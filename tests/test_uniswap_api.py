@@ -1,40 +1,37 @@
 import unittest
-from web3 import Web3
 
 from flare_uniswap_strategy.config import load_config
 from flare_uniswap_strategy.execution.uniswap_api import (
     UniswapApiClient,
-    UniswapV4Client,
-    V4PoolKey,
+    UniswapApiError,
     build_uniswap_client,
 )
 from flare_uniswap_strategy.models import QuotePayload, SwapIntent
 
 
+class _FakeUniswapApiClient(UniswapApiClient):
+    def __init__(self) -> None:
+        super().__init__("https://example.invalid", "key", timeout_s=1)
+        self.responses: dict[str, dict] = {}
+
+    def _post(self, path: str, payload: dict) -> dict:
+        self.last_call = {"path": path, "payload": payload}
+        return self.responses[path]
+
+
 class UniswapClientSelectionTests(unittest.TestCase):
-    def test_auto_backend_prefers_trading_api_when_key_exists(self) -> None:
-        config = load_config(
-            env={
-                "UNISWAP_API_KEY": "key",
-            },
-            env_file="missing.env",
-        )
+    def test_build_client_requires_api_key(self) -> None:
+        config = load_config(env={}, env_file="missing.env")
+        with self.assertRaisesRegex(UniswapApiError, "UNISWAP_API_KEY"):
+            build_uniswap_client(config)
+
+    def test_build_client_returns_api_client(self) -> None:
+        config = load_config(env={"UNISWAP_API_KEY": "key"}, env_file="missing.env")
         client = build_uniswap_client(config)
         self.assertIsInstance(client, UniswapApiClient)
 
-    def test_auto_backend_falls_back_to_onchain_without_key(self) -> None:
-        config = load_config(env={}, env_file="missing.env")
-        client = build_uniswap_client(config)
-        self.assertIsInstance(client, UniswapV4Client)
 
-
-class UniswapV4ClientTests(unittest.TestCase):
-    def make_client(self) -> UniswapV4Client:
-        config = load_config(env={}, env_file="missing.env")
-        client = build_uniswap_client(config)
-        self.assertIsInstance(client, UniswapV4Client)
-        return client
-
+class UniswapApiClientTests(unittest.TestCase):
     def make_intent(self, token_in: str, token_out: str, amount: int) -> SwapIntent:
         return SwapIntent(
             token_in=token_in,
@@ -46,81 +43,92 @@ class UniswapV4ClientTests(unittest.TestCase):
         )
 
     def test_native_input_never_requires_approval(self) -> None:
-        client = self.make_client()
+        client = _FakeUniswapApiClient()
         approval = client.check_approval(
-            self.make_intent(client.native_token_address, client.usdc_token_address, 10**15)
+            self.make_intent(
+                "0x0000000000000000000000000000000000000000",
+                "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238",
+                10**15,
+            )
         )
         self.assertFalse(approval.approval_required)
         self.assertIsNone(approval.tx_request)
 
-    def test_erc20_input_builds_approval_when_allowance_is_short(self) -> None:
-        client = self.make_client()
-        client._allowance = lambda *_args: 0
-        client._encode_approve_data = lambda *_args: "0xdeadbeef"
-
+    def test_check_approval_maps_transaction_request(self) -> None:
+        client = _FakeUniswapApiClient()
+        client.responses["/check_approval"] = {
+            "approvalTransaction": {
+                "to": "0x0000000000000000000000000000000000000001",
+                "data": "0x01",
+                "value": "0x0",
+                "gasLimit": "0x5208",
+            }
+        }
         approval = client.check_approval(
-            self.make_intent(client.usdc_token_address, client.native_token_address, 1_000_000)
+            self.make_intent(
+                "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238",
+                "0x0000000000000000000000000000000000000000",
+                1_000_000,
+            )
         )
         self.assertTrue(approval.approval_required)
-        self.assertEqual(
-            approval.tx_request.to,
-            Web3.to_checksum_address(client.usdc_token_address),
-        )
-        self.assertEqual(approval.tx_request.data, "0xdeadbeef")
+        self.assertEqual(approval.tx_request.to, "0x0000000000000000000000000000000000000001")
+        self.assertEqual(approval.tx_request.gas, 21000)
 
-    def test_quote_uses_fallback_pool_when_default_fails(self) -> None:
-        client = self.make_client()
-        fallback_pool = V4PoolKey(
-            currency0=client.native_token_address,
-            currency1=client.usdc_token_address,
-            fee=500,
-            tick_spacing=10,
-            hooks="0x0000000000000000000000000000000000000000",
-        )
-        client.discovered_pool_keys = [fallback_pool]
-        attempts: list[V4PoolKey] = []
-
-        def fake_quote(intent: SwapIntent, pool_key: V4PoolKey) -> tuple[int, int]:
-            attempts.append(pool_key)
-            if pool_key == client.default_pool_key:
-                return 0, 50_000
-            return 123_456, 210_000
-
-        client._quote_pool = fake_quote
+    def test_quote_maps_response(self) -> None:
+        client = _FakeUniswapApiClient()
+        client.responses["/quote"] = {
+            "requestId": "req-1",
+            "routing": "CLASSIC",
+            "quote": {
+                "output": {"amount": "456"},
+                "aggregatedOutputs": [{"minAmount": "450"}],
+            },
+        }
         quote = client.quote(
-            self.make_intent(client.native_token_address, client.usdc_token_address, 10**15)
+            self.make_intent(
+                "0x0000000000000000000000000000000000000000",
+                "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238",
+                10**15,
+            )
         )
-        self.assertEqual(attempts, [client.default_pool_key, fallback_pool])
-        self.assertEqual(quote.amount_out_units, 123_456)
-        self.assertEqual(quote.min_amount_out_units, 122_221)
-        self.assertEqual(client.active_pool_key, fallback_pool)
+        self.assertEqual(quote.request_id, "req-1")
+        self.assertEqual(quote.amount_out_units, 456)
+        self.assertEqual(quote.min_amount_out_units, 450)
+        self.assertEqual(client.last_call["path"], "/quote")
 
-    def test_swap_builds_pool_swap_test_tx_request(self) -> None:
-        client = self.make_client()
-        pool_key = V4PoolKey(
-            currency0=client.native_token_address,
-            currency1=client.usdc_token_address,
-            fee=3000,
-            tick_spacing=60,
-            hooks="0x43af75a107BfAF92a3dFAbCD093Eb7f5651a4880",
+    def test_swap_maps_response(self) -> None:
+        client = _FakeUniswapApiClient()
+        client.responses["/swap"] = {
+            "swap": {
+                "to": "0x0000000000000000000000000000000000000002",
+                "data": "0x02",
+                "value": "0x0",
+                "gasLimit": "0x5208",
+                "maxFeePerGas": "0x3b9aca00",
+                "maxPriorityFeePerGas": "0x77359400",
+            }
+        }
+
+        payload = client.swap(
+            self.make_intent(
+                "0x0000000000000000000000000000000000000000",
+                "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238",
+                10**15,
+            ),
+            QuotePayload(
+                request_id="req-1",
+                raw_quote={"route": True},
+                raw_response={},
+                amount_in_units=10**15,
+                amount_out_units=456,
+                min_amount_out_units=450,
+                route_type="CLASSIC",
+            ),
         )
-        quote = QuotePayload(
-            request_id="v4-1",
-            raw_quote={},
-            raw_response={"poolKey": pool_key.to_dict()},
-            amount_in_units=10**15,
-            amount_out_units=999_000,
-            min_amount_out_units=990_000,
-            route_type="V4_SINGLE_POOL",
-        )
-        swap = client.swap(
-            self.make_intent(client.native_token_address, client.usdc_token_address, 10**15),
-            quote,
-        )
-        self.assertEqual(swap.tx_request.to, client.pool_swap_test_address)
-        self.assertEqual(swap.tx_request.value, 10**15)
-        self.assertTrue(swap.tx_request.data.startswith("0x"))
-        self.assertTrue(swap.raw_response["zeroForOne"])
+        self.assertEqual(payload.tx_request.to, "0x0000000000000000000000000000000000000002")
+        self.assertEqual(payload.tx_request.gas, 21000)
+        self.assertEqual(payload.tx_request.max_fee_per_gas, 1000000000)
 
 
 if __name__ == "__main__":

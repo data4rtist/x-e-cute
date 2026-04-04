@@ -55,9 +55,13 @@ class Bar:
 
 @dataclass(slots=True)
 class Signal:
-    action: Literal["BUY_ETH", "SELL_ETH", "HOLD"]
+    action: Literal["REBALANCE", "HOLD"]
     reason: str
-    size_usdc: Decimal | None = None
+    target_allocation: Decimal | None = None
+    reference_price: Decimal | None = None
+    channel_low: Decimal | None = None
+    channel_mid: Decimal | None = None
+    channel_high: Decimal | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _serialize_value(asdict(self))
@@ -137,7 +141,7 @@ class ReceiptResult:
 @dataclass(slots=True)
 class ExecutionResult:
     tx_hash: str | None
-    receipt_status: Literal["confirmed", "failed", "timeout"]
+    receipt_status: Literal["confirmed", "failed", "timeout", "skipped"]
     amount_in_units: int
     amount_out_units: int | None
     error: str | None = None
@@ -154,7 +158,7 @@ class RuntimeState:
     status: Literal["idle", "running", "attempting_swap", "waiting_receipt", "succeeded", "failed", "terminated"]
     attempts: int = 0
     paused: bool = False
-    position: Literal["FLAT_USDC", "LONG_ETH"] = "FLAT_USDC"
+    position: Literal["FLAT_USDC", "PARTIAL_ETH", "LONG_ETH"] = "FLAT_USDC"
     last_signal: str | None = None
     last_tx_hash: str | None = None
     last_error: str | None = None

@@ -10,7 +10,7 @@ def make_bar(price: str, ts: int) -> Bar:
     value = Decimal(price)
     return Bar(
         open_ts=datetime.fromtimestamp(ts, tz=timezone.utc),
-        close_ts=datetime.fromtimestamp(ts + 10, tz=timezone.utc),
+        close_ts=datetime.fromtimestamp(ts + 5, tz=timezone.utc),
         open=value,
         high=value,
         low=value,
@@ -20,33 +20,46 @@ def make_bar(price: str, ts: int) -> Bar:
 
 class BreakoutStrategyTests(unittest.TestCase):
     def test_returns_warmup_before_lookback(self) -> None:
-        strategy = BreakoutStrategy(lookback_bars=2, threshold_bps=0, trade_amount_usdc=Decimal("1"))
+        strategy = BreakoutStrategy(lookback_bars=2)
         state = RuntimeState(phase="strategy_live", status="running")
         signal = strategy.on_bar(make_bar("100", 0), [make_bar("100", 0)], state)
         self.assertEqual(signal.action, "HOLD")
         self.assertEqual(signal.reason, "warmup")
 
-    def test_buy_signal_when_breakout_entry_hits(self) -> None:
-        strategy = BreakoutStrategy(lookback_bars=2, threshold_bps=0, trade_amount_usdc=Decimal("1"))
-        state = RuntimeState(phase="strategy_live", status="running", position="FLAT_USDC")
+    def test_target_allocation_is_zero_below_midpoint(self) -> None:
+        strategy = BreakoutStrategy(lookback_bars=2)
+        state = RuntimeState(phase="strategy_live", status="running")
         signal = strategy.on_bar(
-            make_bar("101", 20),
-            [make_bar("100", 0), make_bar("101", 10)],
+            make_bar("100", 20),
+            [make_bar("100", 0), make_bar("110", 5)],
             state,
         )
-        self.assertEqual(signal.action, "BUY_ETH")
+        self.assertEqual(signal.action, "REBALANCE")
+        self.assertEqual(signal.target_allocation, Decimal("0"))
+        self.assertEqual(signal.channel_mid, Decimal("105"))
 
-    def test_sell_signal_when_breakout_exit_hits(self) -> None:
-        strategy = BreakoutStrategy(lookback_bars=2, threshold_bps=0, trade_amount_usdc=Decimal("1"))
-        state = RuntimeState(phase="strategy_live", status="running", position="LONG_ETH")
+    def test_target_allocation_scales_linearly_in_upper_half(self) -> None:
+        strategy = BreakoutStrategy(lookback_bars=2)
+        state = RuntimeState(phase="strategy_live", status="running")
         signal = strategy.on_bar(
-            make_bar("99", 20),
-            [make_bar("100", 0), make_bar("99", 10)],
+            make_bar("107.5", 20),
+            [make_bar("100", 0), make_bar("110", 5)],
             state,
         )
-        self.assertEqual(signal.action, "SELL_ETH")
+        self.assertEqual(signal.action, "REBALANCE")
+        self.assertEqual(signal.target_allocation, Decimal("0.5"))
+
+    def test_target_allocation_caps_at_one_above_upper_band(self) -> None:
+        strategy = BreakoutStrategy(lookback_bars=2)
+        state = RuntimeState(phase="strategy_live", status="running")
+        signal = strategy.on_bar(
+            make_bar("115", 20),
+            [make_bar("100", 0), make_bar("110", 5)],
+            state,
+        )
+        self.assertEqual(signal.action, "REBALANCE")
+        self.assertEqual(signal.target_allocation, Decimal("1"))
 
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -7,7 +7,6 @@ from flare_uniswap_strategy.config import load_config
 from flare_uniswap_strategy.execution.service import ExecutionService
 from flare_uniswap_strategy.models import (
     ApprovalPayload,
-    ExecutionResult,
     QuotePayload,
     ReceiptResult,
     RuntimeState,
@@ -87,7 +86,9 @@ class ExecutionServiceTests(unittest.TestCase):
                 "SEPOLIA_PRIVATE_KEY": "0xabc",
                 "UNISWAP_API_KEY": "key",
                 "PHASE0_TRADE_AMOUNT_ETH": "0.001",
-                "STRATEGY_TRADE_AMOUNT_USDC": "1.0",
+                "GAS_RESERVE_ETH": "0.001",
+                "MIN_REBALANCE_TRADE_USDC": "0.50",
+                "ALLOCATION_TOLERANCE_BPS": "100",
             },
             env_file="missing.env",
         )
@@ -96,10 +97,17 @@ class ExecutionServiceTests(unittest.TestCase):
         journal = JsonlJournal(Path(tempdir.name) / "runtime.jsonl")
         return ExecutionService(config, FakeApiClient(), FakeWallet(), journal), journal
 
-    def test_phase0_intent_uses_wei_amount(self) -> None:
+    def test_phase0_intent_respects_gas_reserve(self) -> None:
         service, _ = self.make_service()
+        service.wallet.balance_wei = 2 * 10**15
         intent = service.build_phase0_intent()
         self.assertEqual(intent.amount_in_units, 10**15)
+
+    def test_phase0_intent_fails_when_only_reserve_remains(self) -> None:
+        service, _ = self.make_service()
+        service.wallet.balance_wei = 10**15
+        with self.assertRaisesRegex(RuntimeError, "gas reserve"):
+            service.build_phase0_intent()
 
     def test_phase0_execution_success(self) -> None:
         service, journal = self.make_service()
@@ -108,44 +116,67 @@ class ExecutionServiceTests(unittest.TestCase):
         self.assertIsNotNone(result.tx_hash)
         self.assertGreaterEqual(len(journal.read_all()), 4)
 
-    def test_buy_signal_uses_usdc_balance(self) -> None:
-        service, _ = self.make_service()
+    def test_rebalance_signal_buys_eth_with_usdc(self) -> None:
+        service, journal = self.make_service()
+        service.wallet.balance_wei = 10**15
+        service.wallet.usdc_balance = 2_000_000
         state = RuntimeState(phase="strategy_live", status="running")
-        result = service.execute_signal(Signal("BUY_ETH", "entry", Decimal("1")), state)
+        result = service.execute_signal(
+            Signal("REBALANCE", "target", target_allocation=Decimal("1"), reference_price=Decimal("2000")),
+            state,
+        )
         self.assertEqual(result.receipt_status, "confirmed")
-        self.assertEqual(state.position, "LONG_ETH")
-        self.assertEqual(state.metadata["managed_eth_units"], 123)
+        events = journal.read_all()
+        intent_event = next(event for event in events if event["event"] == "swap_intent")
+        self.assertEqual(intent_event["intent"]["token_in"], service.config.usdc_token_address)
+        self.assertEqual(intent_event["intent"]["amount_in_units"], 2_000_000)
 
-    def test_buy_signal_runs_approval_when_needed(self) -> None:
+    def test_rebalance_signal_runs_approval_when_needed(self) -> None:
         service, _ = self.make_service()
+        service.wallet.balance_wei = 10**15
+        service.wallet.usdc_balance = 2_000_000
         service.api_client.approval_required = True
         state = RuntimeState(phase="strategy_live", status="running")
-        result = service.execute_signal(Signal("BUY_ETH", "entry", Decimal("1")), state)
+        result = service.execute_signal(
+            Signal("REBALANCE", "target", target_allocation=Decimal("1"), reference_price=Decimal("2000")),
+            state,
+        )
         self.assertEqual(result.receipt_status, "confirmed")
         self.assertEqual(result.approval_tx_hash, "0xtx1")
         self.assertEqual(result.tx_hash, "0xtx2")
 
-    def test_sell_signal_updates_position(self) -> None:
-        service, _ = self.make_service()
-        state = RuntimeState(phase="strategy_live", status="running", position="LONG_ETH")
-        result = service.execute_signal(Signal("SELL_ETH", "exit"), state)
-        self.assertEqual(result.receipt_status, "confirmed")
-        self.assertEqual(state.position, "FLAT_USDC")
-
-    def test_sell_signal_uses_managed_eth_position_when_present(self) -> None:
+    def test_rebalance_signal_sells_only_tradeable_eth(self) -> None:
         service, journal = self.make_service()
-        state = RuntimeState(
-            phase="strategy_live",
-            status="running",
-            position="LONG_ETH",
-            metadata={"managed_eth_units": 42},
+        service.wallet.balance_wei = 2 * 10**15
+        service.wallet.usdc_balance = 0
+        state = RuntimeState(phase="strategy_live", status="running", position="LONG_ETH")
+        result = service.execute_signal(
+            Signal("REBALANCE", "target", target_allocation=Decimal("0"), reference_price=Decimal("2000")),
+            state,
         )
-        result = service.execute_signal(Signal("SELL_ETH", "exit"), state)
         self.assertEqual(result.receipt_status, "confirmed")
         events = journal.read_all()
         intent_event = next(event for event in events if event["event"] == "swap_intent")
-        self.assertEqual(intent_event["intent"]["amount_in_units"], 42)
-        self.assertEqual(state.metadata["managed_eth_units"], 0)
+        self.assertEqual(intent_event["intent"]["token_in"], service.config.native_token_address)
+        self.assertEqual(intent_event["intent"]["amount_in_units"], 10**15)
+
+    def test_rebalance_signal_skips_when_within_tolerance(self) -> None:
+        service, journal = self.make_service()
+        service.wallet.balance_wei = 15 * 10**14
+        service.wallet.usdc_balance = 1_000_000
+        state = RuntimeState(phase="strategy_live", status="running")
+        result = service.execute_signal(
+            Signal(
+                "REBALANCE",
+                "target",
+                target_allocation=Decimal("0.505"),
+                reference_price=Decimal("2000"),
+            ),
+            state,
+        )
+        self.assertEqual(result.receipt_status, "skipped")
+        plan_event = next(event for event in journal.read_all() if event["event"] == "rebalance_plan")
+        self.assertEqual(plan_event["plan"]["skip_reason"], "within_tolerance")
 
 
 if __name__ == "__main__":

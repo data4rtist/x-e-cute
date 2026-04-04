@@ -95,12 +95,12 @@ def main(argv: list[str] | None = None) -> int:
                 config.flare_coston2_rpc_url,
                 config.ftso_v2_address,
                 config.ftso_eth_usd_feed_id,
+                use_observation_time=True,
             )
             bar_builder = FixedIntervalBarBuilder(config.bar_interval_s)
             strategy = BreakoutStrategy(
                 config.breakout_lookback_bars,
                 config.breakout_threshold_bps,
-                config.strategy_trade_amount_usdc,
             )
             result_state = worker.run_strategy_loop(
                 data_source,
