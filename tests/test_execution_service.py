@@ -115,6 +115,15 @@ class ExecutionServiceTests(unittest.TestCase):
         self.assertEqual(result.receipt_status, "confirmed")
         self.assertEqual(state.position, "LONG_ETH")
 
+    def test_buy_signal_runs_approval_when_needed(self) -> None:
+        service, _ = self.make_service()
+        service.api_client.approval_required = True
+        state = RuntimeState(phase="strategy_live", status="running")
+        result = service.execute_signal(Signal("BUY_ETH", "entry", Decimal("1")), state)
+        self.assertEqual(result.receipt_status, "confirmed")
+        self.assertEqual(result.approval_tx_hash, "0xtx1")
+        self.assertEqual(result.tx_hash, "0xtx2")
+
     def test_sell_signal_updates_position(self) -> None:
         service, _ = self.make_service()
         state = RuntimeState(phase="strategy_live", status="running", position="LONG_ETH")
@@ -125,4 +134,3 @@ class ExecutionServiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

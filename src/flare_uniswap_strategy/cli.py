@@ -10,7 +10,7 @@ from flare_uniswap_strategy.control.api import ControlApiServer
 from flare_uniswap_strategy.data.bars import FixedIntervalBarBuilder
 from flare_uniswap_strategy.data.ftso import FtsoV2DataSource
 from flare_uniswap_strategy.execution.service import ExecutionService
-from flare_uniswap_strategy.execution.uniswap_api import UniswapApiClient
+from flare_uniswap_strategy.execution.uniswap_api import build_uniswap_client
 from flare_uniswap_strategy.execution.wallet import SepoliaWallet
 from flare_uniswap_strategy.models import RuntimeState
 from flare_uniswap_strategy.reporting.journal import JsonlJournal
@@ -23,11 +23,7 @@ def build_execution_service(config: AppConfig, journal: JsonlJournal) -> Executi
     if not config.sepolia_private_key:
         raise RuntimeError("SEPOLIA_PRIVATE_KEY is required")
     wallet = SepoliaWallet(config.sepolia_rpc_url, config.sepolia_private_key, config.sepolia_chain_id)
-    api_client = UniswapApiClient(
-        config.uniswap_api_base_url,
-        config.uniswap_api_key,
-        timeout_s=config.quote_timeout_s,
-    )
+    api_client = build_uniswap_client(config)
     return ExecutionService(config, api_client, wallet, journal)
 
 
