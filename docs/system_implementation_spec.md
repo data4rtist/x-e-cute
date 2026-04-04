@@ -108,14 +108,18 @@ After Phase 1 works, add:
 - strategy evaluation only on closed bars
 - one built-in ETH/USDC breakout strategy
 - signal-to-swap translation
-- pause/resume and status surfaces
+- minimal pause/resume and status surfaces
 
-### Phase 3: Flare-side reporting
+### Phase 3: optional reporting and operator controls
 
 Optional after live execution is stable:
 
 - Coston2 reporting contract integration
 - optional FDC `IEVMTransaction` verification flow
+- richer health/status endpoints
+- config update controls
+- emergency stop controls
+- diagnostics endpoints
 
 ## 3. Package Layout
 
@@ -318,7 +322,9 @@ General command:
 
 `dry-run` may write a journal event, but it never broadcasts. If quote acquisition fails, it exits with an error.
 
-Phase 2 can add `status`, `pause`, and `resume`.
+Phase 2 can add minimal `status`, `pause`, and `resume`.
+
+Richer operator controls such as config updates, emergency controls, and diagnostics are explicitly deferred to optional Phase 3.
 
 ## 10. Persistence Model
 
@@ -437,6 +443,12 @@ Phase 2:
 - closed-bar generation is stable
 - strategy signals produce valid swap intents
 
+Optional Phase 3:
+
+- Coston2 reporting path works
+- optional FDC verification path works
+- richer operator control endpoints behave as expected
+
 ## 14. Acceptance Criteria
 
 Phase 0a is complete when:
@@ -464,3 +476,8 @@ Phase 2 is complete when:
 - the hardcoded intent is replaced by strategy-generated intents
 - FTSOv2-driven bars are used as the signal source
 - the operator can inspect runtime status and pause/resume the worker
+
+Optional Phase 3 is complete when:
+
+- Flare-side reporting is available if needed
+- richer operator controls are available if needed
