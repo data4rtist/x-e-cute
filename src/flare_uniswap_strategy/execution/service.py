@@ -58,13 +58,22 @@ class ExecutionService:
         if signal.action == "BUY_ETH":
             intent = self._build_buy_intent(signal)
         elif signal.action == "SELL_ETH":
-            intent = self._build_sell_intent()
+            intent = self._build_sell_intent(state)
         else:
             raise ValueError("HOLD signals must not be executed")
 
         result = self.execute_intent(intent)
         if result.receipt_status == "confirmed":
-            state.position = "LONG_ETH" if signal.action == "BUY_ETH" else "FLAT_USDC"
+            if signal.action == "BUY_ETH":
+                state.position = "LONG_ETH"
+                if result.amount_out_units is not None:
+                    state.metadata["managed_eth_units"] = int(result.amount_out_units)
+                state.metadata["managed_usdc_units"] = 0
+            else:
+                state.position = "FLAT_USDC"
+                state.metadata["managed_eth_units"] = 0
+                if result.amount_out_units is not None:
+                    state.metadata["managed_usdc_units"] = int(result.amount_out_units)
         return result
 
     def execute_intent(self, intent: SwapIntent) -> ExecutionResult:
@@ -137,10 +146,11 @@ class ExecutionService:
             explorer_url=self.explorer_url_builder(tx_hash),
         )
 
-    def _build_sell_intent(self) -> SwapIntent:
+    def _build_sell_intent(self, state: RuntimeState) -> SwapIntent:
         amount_wei = int(self.config.phase0_trade_amount_eth * Decimal(10**18))
         available = self.wallet.native_balance_wei()
-        sell_amount = min(available, amount_wei)
+        managed_amount = int(state.metadata.get("managed_eth_units", 0) or 0)
+        sell_amount = min(available, managed_amount) if managed_amount > 0 else min(available, amount_wei)
         if sell_amount <= 0:
             raise RuntimeError("No ETH balance available to sell")
         return SwapIntent(
@@ -167,4 +177,3 @@ class ExecutionService:
             chain_id=self.config.sepolia_chain_id,
             swapper=self.wallet.address,
         )
-

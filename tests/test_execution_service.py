@@ -114,6 +114,7 @@ class ExecutionServiceTests(unittest.TestCase):
         result = service.execute_signal(Signal("BUY_ETH", "entry", Decimal("1")), state)
         self.assertEqual(result.receipt_status, "confirmed")
         self.assertEqual(state.position, "LONG_ETH")
+        self.assertEqual(state.metadata["managed_eth_units"], 123)
 
     def test_buy_signal_runs_approval_when_needed(self) -> None:
         service, _ = self.make_service()
@@ -130,6 +131,21 @@ class ExecutionServiceTests(unittest.TestCase):
         result = service.execute_signal(Signal("SELL_ETH", "exit"), state)
         self.assertEqual(result.receipt_status, "confirmed")
         self.assertEqual(state.position, "FLAT_USDC")
+
+    def test_sell_signal_uses_managed_eth_position_when_present(self) -> None:
+        service, journal = self.make_service()
+        state = RuntimeState(
+            phase="strategy_live",
+            status="running",
+            position="LONG_ETH",
+            metadata={"managed_eth_units": 42},
+        )
+        result = service.execute_signal(Signal("SELL_ETH", "exit"), state)
+        self.assertEqual(result.receipt_status, "confirmed")
+        events = journal.read_all()
+        intent_event = next(event for event in events if event["event"] == "swap_intent")
+        self.assertEqual(intent_event["intent"]["amount_in_units"], 42)
+        self.assertEqual(state.metadata["managed_eth_units"], 0)
 
 
 if __name__ == "__main__":
