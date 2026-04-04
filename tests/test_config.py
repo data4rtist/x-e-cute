@@ -13,6 +13,8 @@ class ConfigTests(unittest.TestCase):
                 "UNISWAP_API_KEY": "key",
                 "PHASE0_TRADE_AMOUNT_ETH": "0.002",
                 "MAX_ATTEMPTS": "5",
+                "DEMO_TRADE_INTERVAL_BARS": "8",
+                "DEMO_TRADE_SIZE_USDC": "2.5",
             },
             env_file="missing.env",
         )
@@ -22,6 +24,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.uniswap_api_key, "key")
         self.assertEqual(config.phase0_trade_amount_eth, Decimal("0.002"))
         self.assertEqual(config.max_attempts, 5)
+        self.assertEqual(config.demo_trade_interval_bars, 8)
+        self.assertEqual(config.demo_trade_size_usdc, Decimal("2.5"))
 
     def test_redacted_config_hides_secret_values(self) -> None:
         config = load_config(
@@ -34,6 +38,8 @@ class ConfigTests(unittest.TestCase):
         redacted = config.redacted_dict()
         self.assertTrue(redacted["sepolia_private_key_present"])
         self.assertTrue(redacted["uniswap_api_key_present"])
+        self.assertIn("demo_trade_interval_bars", redacted)
+        self.assertIn("demo_trade_size_usdc", redacted)
         self.assertNotIn("0xabc", str(redacted))
         self.assertNotIn("'uniswap_api_key':", str(redacted))
 

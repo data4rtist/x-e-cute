@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser("show-config")
 
     run_parser = subparsers.add_parser("run")
-    run_parser.add_argument("--phase", choices=["integrated", "strategy"], default="integrated")
+    run_parser.add_argument("--phase", choices=["integrated", "strategy", "demo"], default="integrated")
     run_parser.add_argument("--bars", type=int, default=None)
     run_parser.add_argument("--with-control-api", action="store_true")
 
@@ -82,7 +82,8 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(result_state.to_dict())
             return 0 if result_state.last_error is None else 1
 
-        state = RuntimeState(phase="strategy_live", status="idle", position=config.initial_position)
+        runtime_phase = "strategy_live" if args.phase == "strategy" else "strategy_demo"
+        state = RuntimeState(phase=runtime_phase, status="idle", position=config.initial_position)
         api_server = None
         if args.with_control_api:
             api_server = ControlApiServer(state, host=config.control_host, port=config.control_port)
@@ -98,17 +99,25 @@ def main(argv: list[str] | None = None) -> int:
                 use_observation_time=True,
             )
             bar_builder = FixedIntervalBarBuilder(config.bar_interval_s)
-            strategy = BreakoutStrategy(
-                config.breakout_lookback_bars,
-                config.breakout_threshold_bps,
-            )
-            result_state = worker.run_strategy_loop(
-                data_source,
-                bar_builder,
-                strategy,
-                service,
-                max_closed_bars=args.bars,
-            )
+            if args.phase == "strategy":
+                strategy = BreakoutStrategy(
+                    config.breakout_lookback_bars,
+                    config.breakout_threshold_bps,
+                )
+                result_state = worker.run_strategy_loop(
+                    data_source,
+                    bar_builder,
+                    strategy,
+                    service,
+                    max_closed_bars=args.bars,
+                )
+            else:
+                result_state = worker.run_demo_loop(
+                    data_source,
+                    bar_builder,
+                    service,
+                    max_closed_bars=args.bars,
+                )
             _print_json(result_state.to_dict())
             return 0
         finally:

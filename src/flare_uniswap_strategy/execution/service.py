@@ -65,6 +65,70 @@ class ExecutionService:
         intent = self.build_phase0_intent()
         return self.execute_intent(intent, trace_id=self._new_trace_id(), origin="phase0_swap")
 
+    def build_demo_buy_intent(self) -> SwapIntent:
+        amount_units = min(
+            self._usdc_to_units(self.config.demo_trade_size_usdc),
+            self.wallet.erc20_balance(self.config.usdc_token_address),
+        )
+        if amount_units <= 0:
+            raise RuntimeError("No USDC balance available for demo buy")
+        return SwapIntent(
+            token_in=self.config.usdc_token_address,
+            token_out=self.config.native_token_address,
+            amount_in_units=amount_units,
+            slippage_bps=self.config.slippage_bps,
+            chain_id=self.config.sepolia_chain_id,
+            swapper=self.wallet.address,
+        )
+
+    def build_demo_sell_intent(self, state: RuntimeState) -> SwapIntent:
+        inventory_units = int(state.metadata.get("demo_inventory_eth_units", 0) or 0)
+        amount_units = min(inventory_units, self._tradeable_native_balance_wei())
+        if amount_units <= 0:
+            raise RuntimeError("No demo ETH inventory available for demo sell")
+        return SwapIntent(
+            token_in=self.config.native_token_address,
+            token_out=self.config.usdc_token_address,
+            amount_in_units=amount_units,
+            slippage_bps=self.config.slippage_bps,
+            chain_id=self.config.sepolia_chain_id,
+            swapper=self.wallet.address,
+        )
+
+    def execute_demo_swap(
+        self,
+        side: str,
+        state: RuntimeState,
+        *,
+        reference_price: Decimal,
+    ) -> ExecutionResult:
+        if side == "BUY_ETH":
+            intent = self.build_demo_buy_intent()
+        elif side == "SELL_ETH":
+            intent = self.build_demo_sell_intent(state)
+        else:
+            raise ValueError(f"Unsupported demo side: {side}")
+
+        result = self.execute_intent(
+            intent,
+            trace_id=self._new_trace_id(),
+            origin=f"demo_{side.lower()}",
+        )
+        if result.receipt_status == "confirmed":
+            if side == "BUY_ETH":
+                state.metadata["demo_inventory_eth_units"] = int(result.amount_out_units or 0)
+                state.metadata["demo_next_side"] = "SELL_ETH"
+            else:
+                remaining_inventory = max(
+                    0,
+                    int(state.metadata.get("demo_inventory_eth_units", 0) or 0) - intent.amount_in_units,
+                )
+                state.metadata["demo_inventory_eth_units"] = remaining_inventory
+                state.metadata["demo_next_side"] = "BUY_ETH"
+        snapshot = self._portfolio_snapshot(reference_price)
+        self._apply_snapshot(snapshot, state, None)
+        return result
+
     def execute_signal(self, signal: Signal, state: RuntimeState) -> ExecutionResult:
         if signal.action != "REBALANCE":
             raise ValueError("Only REBALANCE signals can be executed")

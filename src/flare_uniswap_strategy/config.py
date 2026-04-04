@@ -80,6 +80,9 @@ class AppConfig:
     bar_interval_s: int = 5
     breakout_lookback_bars: int = 20
     breakout_threshold_bps: int = 0
+    demo_trade_interval_bars: int = 6
+    demo_trade_size_usdc: Decimal = Decimal("1.0")
+    demo_initial_side: str = "BUY_ETH"
     initial_position: str = "FLAT_USDC"
     control_host: str = "127.0.0.1"
     control_port: int = 8787
@@ -108,6 +111,9 @@ class AppConfig:
             "bar_interval_s": self.bar_interval_s,
             "breakout_lookback_bars": self.breakout_lookback_bars,
             "breakout_threshold_bps": self.breakout_threshold_bps,
+            "demo_trade_interval_bars": self.demo_trade_interval_bars,
+            "demo_trade_size_usdc": str(self.demo_trade_size_usdc),
+            "demo_initial_side": self.demo_initial_side,
             "initial_position": self.initial_position,
             "control_host": self.control_host,
             "control_port": self.control_port,
@@ -155,6 +161,9 @@ def load_config(
         bar_interval_s=_coerce_int(merged.get("BAR_INTERVAL_S"), 5),
         breakout_lookback_bars=_coerce_int(merged.get("BREAKOUT_LOOKBACK_BARS"), 20),
         breakout_threshold_bps=_coerce_int(merged.get("BREAKOUT_THRESHOLD_BPS"), 0),
+        demo_trade_interval_bars=_coerce_int(merged.get("DEMO_TRADE_INTERVAL_BARS"), 6),
+        demo_trade_size_usdc=_coerce_decimal(merged.get("DEMO_TRADE_SIZE_USDC"), "1.0"),
+        demo_initial_side=merged.get("DEMO_INITIAL_SIDE", "BUY_ETH"),
         initial_position=merged.get("INITIAL_POSITION", "FLAT_USDC"),
         control_host=merged.get("CONTROL_HOST", "127.0.0.1"),
         control_port=_coerce_int(merged.get("CONTROL_PORT"), 8787),

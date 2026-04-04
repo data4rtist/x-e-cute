@@ -102,6 +102,7 @@ class QuotePayload:
     amount_out_units: int
     min_amount_out_units: int
     route_type: str
+    tx_failure_reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return _serialize_value(asdict(self))
@@ -154,7 +155,7 @@ class ExecutionResult:
 
 @dataclass(slots=True)
 class RuntimeState:
-    phase: Literal["tee_smoke", "swap_once", "integrated_execution", "strategy_live"]
+    phase: Literal["tee_smoke", "swap_once", "integrated_execution", "strategy_live", "strategy_demo"]
     status: Literal["idle", "running", "attempting_swap", "waiting_receipt", "succeeded", "failed", "terminated"]
     attempts: int = 0
     paused: bool = False

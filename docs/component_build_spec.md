@@ -23,7 +23,7 @@ This document is intentionally practical. Early phases are narrow on purpose.
 - Phase `0b` proves one standalone live swap on Sepolia through Uniswap.
 - Phase `0-review` is an internal learning gate between `0b` and `1`. It may change later phase contracts.
 - Phase `1` combines the proven Phase `0a` and `0b` pieces inside FCC.
-- Phase `2` adds strategy, market data, and the full ETH/USDC directional path.
+- Phase `2` adds strategy, market data, and continuous ETH/USDC allocation rebalancing.
 - Phase `3` is optional and adds Flare-side reporting plus richer operator controls.
 
 Do not generalize Phase `0a` or `0b` beyond what is needed to prove deployment and execution.
@@ -32,13 +32,26 @@ Do not generalize Phase `0a` or `0b` beyond what is needed to prove deployment a
 - Every phase must end with both automated checks and live evidence.
 - If live validation fails, stop and fix the current phase. Do not continue by assumption.
 - The goal is a proven working PoC, not a theoretically complete codebase.
+- Build only against the real execution path defined in `docs/design_spec.md` and `docs/system_implementation_spec.md`.
+- The intended end state is the real end-to-end PoC: local Docker build, local deployment, tunnel exposure, FCC/Coston2 registration and TEE validation, then live Sepolia execution where the phase requires it.
+- Do not replace blocked infrastructure steps with shortcuts. If the real path is not working yet, the phase remains incomplete.
 
-## 3. Execution Protocol For Implementer LLM
+## 3. Validation Integrity Rules
+
+- No cheating is allowed in phase validation or evidence collection.
+- Mocked, stubbed, replayed, hardcoded, hand-crafted, or manually edited outputs do not count as live validation.
+- Unit tests and mocked integration tests are allowed only in the required test suite. They never satisfy phase acceptance on their own.
+- `dry-run`, fixture playback, fake success flags, bypass switches, local-only stand-ins, or manually submitted evidence cannot be used to claim completion of a live phase.
+- Logs, journals, transaction hashes, explorer links, tunnel behavior, FCC registration state, and receipt outcomes must come from the real execution path for that phase.
+- Evidence must be produced by the same code path the operator will actually run, not by a separate demo-only or validation-only path.
+- If a dependency is unstable or unavailable, document the failure and repair the real path. Do not simulate success to move forward.
+
+## 4. Execution Protocol For Implementer LLM
 
 Follow this loop for every phase:
 
 1. Read the current phase section in Doc 2 and this document.
-2. Implement only the modules in scope for that phase.
+2. Implement only the modules in scope for that phase, and keep them on the documented real execution path.
 3. Run the required tests for touched modules.
 4. Run the phase live validation steps.
 5. Record evidence before moving on.
@@ -52,10 +65,11 @@ Required evidence package per phase:
 - log file or journal path
 - transaction hash and explorer link for any live swap phase
 - note of any deviations discovered during live deployment
+- explicit note that the evidence came from the real phase code path and not from mocks, fixtures, or dry-run behavior
 
 The implementer must treat a phase as incomplete until the evidence package exists.
 
-## 4. Phase 0 Learning Gate
+## 5. Phase 0 Learning Gate
 
 After successful completion of Phase `0a` and `0b`, pause before Phase `1`.
 
@@ -92,7 +106,7 @@ Required outputs from Phase `0-review`:
 - explicit list of changes to later phases, if any
 - freeze of the interfaces reused in Phase `1`
 
-## 5. Phase Roadmap
+## 6. Phase Roadmap
 
 ### Phase 0a: FCC runtime bring-up
 
@@ -122,11 +136,13 @@ Acceptance:
 - extension boots on Coston2 workflow
 - heartbeat stays alive in the TEE runtime
 - shutdown is clean and observable
+- acceptance is based on the actual FCC/Coston2 workflow, not a local mock of the runtime or registration steps
 
 Required evidence:
 - heartbeat log or journal output
 - Coston2 deployment/registration notes
 - command log showing the extension remained alive in the TEE workflow
+- tunnel and runtime evidence produced from the real local deployment path
 
 ### Phase 0b: standalone Uniswap swap proof
 
@@ -159,11 +175,13 @@ Acceptance:
 - one confirmed Sepolia swap succeeds
 - journal contains request, tx submission, and terminal result
 - timeout behavior is explicit and operator-visible
+- the confirmed swap, receipt, and journal evidence come from the real Uniswap-to-Sepolia execution path, not a dry-run or mocked wallet path
 
 Required evidence:
 - Sepolia tx hash
 - public explorer link for the confirmed swap
 - journal snippet showing terminal result
+- note confirming the tx hash and journal came from the same execution run
 
 ### Phase 0-review: learnings and contract freeze
 
@@ -183,6 +201,7 @@ Required tests:
 
 Acceptance:
 - later phases are updated from real deployment findings, not only local assumptions
+- no contract freeze or later-phase signoff is allowed based on simulated deployment outcomes
 
 Required evidence:
 - lessons-learned note
@@ -222,17 +241,19 @@ Acceptance:
 - one attempt can confirm successfully on Sepolia
 - journal records the terminal result
 - worker exits after first confirmed success
+- completion requires the worker, FCC runtime, and Sepolia execution to be exercised together on the real integrated path
 
 Required evidence:
 - logs showing the worker ran inside FCC
 - Sepolia tx hash from the FCC-hosted run
 - public explorer link for the confirmed swap
 - journal showing retries if any and terminal success
+- proof that the FCC-hosted run used the shared execution service rather than a phase-specific shortcut path
 
 ### Phase 2: strategy-capable trading runtime
 
 Objective:
-- replace the hardcoded swap with a live ETH/USDC directional strategy
+- replace the hardcoded swap with a live ETH/USDC Donchian allocation strategy
 
 Modules in scope:
 - `config.py`
@@ -253,32 +274,34 @@ Modules in scope:
 Implementation tasks:
 - read raw ETH observations from FTSOv2
 - build closed bars with warmup before live decisions
-- implement a single built-in breakout strategy
-- extend execution from hardcoded ETH sell to directional ETH/USDC trading
-- add `/check_approval` for the USDC-input path when entering `LONG_ETH`
-- keep ETH-input exit path for `LONG_ETH -> FLAT_USDC`
-- map signals to swap intents
+- implement a single built-in Donchian allocation strategy on 5-second bars
+- extend execution from the hardcoded swap to allocation-based ETH/USDC rebalancing
+- keep a fixed ETH gas reserve outside tradeable capital so idle capital remains mostly in USDC
+- add `/check_approval` for USDC-input rebalances that increase ETH allocation
+- keep ETH-input rebalance handling for reducing ETH allocation back toward USDC
+- map target allocations to swap intents
 - expose minimal status, pause, and resume controls
 
 Required tests:
 - FTSOv2 mapping
 - bar close logic and warmup handling
-- breakout signal generation
-- USDC approval-needed entry path
-- ETH exit path without approval
-- signal-to-intent mapping
+- Donchian allocation signal generation
+- USDC-input rebalance path with approval
+- ETH-input rebalance path without approval
+- allocation-to-intent mapping
 - pause/resume behavior
 
 Acceptance:
 - strategy acts only on closed bars after warmup
 - FTSOv2-driven bars are the live signal source
-- hardcoded intents are replaced by strategy-generated intents
-- system can move between `FLAT_USDC` and `LONG_ETH`
+- hardcoded intents are replaced by strategy-generated rebalance intents
+- system can continuously rebalance between mostly-USDC and ETH exposure while preserving the ETH gas reserve
 - operator can inspect minimal status and pause/resume execution
+- acceptance must be based on the real FTSOv2-to-strategy-to-execution path, not synthetic bars or manually injected signals presented as live behavior
 
 Required evidence:
 - log or journal proof of warmup before live evaluation
-- journal entries showing signal generation on closed bars
+- journal entries showing allocation decisions on closed bars
 - at least one live tx hash produced by strategy-driven execution
 - public explorer link for the live strategy-driven swap
 
@@ -310,7 +333,7 @@ Required evidence:
 - reporter output or tx/report reference
 - control endpoint validation notes
 
-## 6. Module Build Matrix
+## 7. Module Build Matrix
 
 | Module | First phase | Build contract | Key tests | Exit condition |
 | --- | --- | --- | --- | --- |
@@ -320,18 +343,18 @@ Required evidence:
 | `runtime/smoke.py` | `0a` | Long-lived heartbeat process only | start, loop, shutdown | stable heartbeat in FCC |
 | `runtime/worker.py` | `1` | Integrate proven execution path, later strategy loop | retry, stop on success | worker matches active phase loop contract |
 | `runtime/state.py` | `0a` | Minimal early-phase state, expanded in `2` | state transition tests | state is sufficient for observability and control |
-| `execution/uniswap_api.py` | `0b` | Start with `/quote` + `/swap`, add `/check_approval` in `2` | response mapping, error mapping | request/response mapping works against mocks and live flow |
+| `execution/uniswap_api.py` | `0b` | Start with `/quote` + `/swap`, add `/check_approval` in `2` | response mapping, error mapping | request/response mapping works in tests and on the real live flow |
 | `execution/wallet.py` | `0b` | Sign, broadcast, wait for receipt | send, receipt, timeout | tx lifecycle works on Sepolia |
-| `execution/service.py` | `0b` | Own intent construction, unit conversion, orchestration; expand to directional trading in `2` | one-shot flow, failure mapping | one module owns execution orchestration cleanly |
+| `execution/service.py` | `0b` | Own intent construction, unit conversion, orchestration; expand to allocation rebalancing in `2` | one-shot flow, failure mapping | one module owns execution orchestration cleanly |
 | `reporting/journal.py` | `0a` | Append-only JSONL for early phases | append, flush, schema shape | journal is readable and sufficient for debugging |
 | `data/ftso.py` | `2` | Read raw ETH observations only | mapping, stale-data handling | valid price observations reach the bar builder |
 | `data/bars.py` | `2` | Turn observations into closed bars with warmup | bar close logic, warmup count | strategy sees only closed warmed-up bars |
 | `strategies/base.py` | `2` | Define one strategy contract | contract conformance tests | built-in strategy can plug into runtime cleanly |
-| `strategies/breakout.py` | `2` | One built-in ETH/USDC breakout strategy | signal tests, edge cases | deterministic signals from test fixtures |
+| `strategies/breakout.py` | `2` | One built-in ETH/USDC Donchian allocation strategy | signal tests, edge cases | deterministic signals from test fixtures |
 | `control/api.py` | `2` | Minimal status/pause/resume first, richer endpoints in `3` | endpoint tests, pause/resume | operator can inspect and control the loop |
 | `reporting/flare_reporter.py` | `3` | Optional Flare-side trade reporting and verification hooks | request mapping, retry/error handling | reporting is additive and does not block trading |
 
-## 7. Module Notes
+## 8. Module Notes
 
 ### `config.py`
 
@@ -348,13 +371,15 @@ Required evidence:
 
 - This is the main seam between early-phase proof code and the later strategy system.
 - Freeze the early-phase execution contract after `0-review`, then extend it in Phase `2` rather than replacing it.
+- Do not add a demo-only execution branch that bypasses the real quote, signing, broadcast, or receipt path for acceptance runs.
 
 ### `runtime/worker.py`
 
 - Phase `1` reuses the live-proven one-shot execution path.
 - Phase `2` replaces the hardcoded trigger with data-driven signals, not the worker ownership model.
+- The worker must call the real execution service used by the standalone proof, not an alternate fake-success path used only inside FCC.
 
-## 8. Cross-Phase Test Strategy
+## 9. Cross-Phase Test Strategy
 
 - Unit tests cover mapping, state transitions, and deterministic strategy behavior.
 - Mocked integration tests cover Uniswap client, wallet, and control surfaces.
@@ -362,10 +387,12 @@ Required evidence:
   Phase `0a` proves FCC deployment.
   Phase `0b` proves Sepolia swap execution.
   Phase `1` proves integrated execution from inside FCC.
+- Mocked tests protect code quality, but they never replace the real deployment, tunnel, FCC, Uniswap, RPC, or receipt path required for phase completion.
+- Live validation must use the documented production-intended path for that phase end to end.
 - No phase is complete until both tests and live evidence are recorded.
 - After `0-review`, rerun all earlier tests before starting Phase `1`.
 
-## 9. Final Exit Criteria
+## 10. Final Exit Criteria
 
 The module roadmap is complete when:
 
@@ -373,6 +400,7 @@ The module roadmap is complete when:
 - each module listed in the build matrix has been implemented in its first owning phase
 - Phase `0-review` has either frozen the later contracts or explicitly revised them
 - every required evidence package has been produced
-- the Phase `2` system can run the intended ETH/USDC directional strategy end to end
+- the Phase `2` system can run the intended ETH/USDC continuous allocation strategy end to end on the real documented path
+- the end-to-end PoC has been demonstrated through the real local deployment and tunnel-based FCC workflow defined in the docs, with no mocked or fabricated substitute used to claim completion
 
 Phase `3` remains optional.
