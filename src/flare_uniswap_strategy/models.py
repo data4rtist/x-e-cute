@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal
+
+
+def _serialize_value(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + bytes(value).hex()
+    if hasattr(value, "hex") and callable(value.hex):
+        try:
+            return value.hex()
+        except TypeError:
+            pass
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    if isinstance(value, list):
+        return [_serialize_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _serialize_value(item) for key, item in value.items()}
+    return value
+
+
+@dataclass(slots=True)
+class PricePoint:
+    ts: datetime
+    price: Decimal
+    source: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class Bar:
+    open_ts: datetime
+    close_ts: datetime
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class Signal:
+    action: Literal["BUY_ETH", "SELL_ETH", "HOLD"]
+    reason: str
+    size_usdc: Decimal | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class SwapIntent:
+    token_in: str
+    token_out: str
+    amount_in_units: int
+    slippage_bps: int
+    chain_id: int
+    swapper: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class TxRequest:
+    to: str
+    data: str
+    value: int
+    gas: int | None = None
+    max_fee_per_gas: int | None = None
+    max_priority_fee_per_gas: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class QuotePayload:
+    request_id: str
+    raw_quote: dict[str, Any]
+    raw_response: dict[str, Any]
+    amount_in_units: int
+    amount_out_units: int
+    min_amount_out_units: int
+    route_type: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class ApprovalPayload:
+    approval_required: bool
+    tx_request: TxRequest | None
+    raw_response: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class SwapPayload:
+    tx_request: TxRequest
+    raw_response: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class ReceiptResult:
+    tx_hash: str
+    success: bool
+    block_number: int | None = None
+    gas_used: int | None = None
+    raw_receipt: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class ExecutionResult:
+    tx_hash: str | None
+    receipt_status: Literal["confirmed", "failed", "timeout"]
+    amount_in_units: int
+    amount_out_units: int | None
+    error: str | None = None
+    approval_tx_hash: str | None = None
+    explorer_url: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
+
+
+@dataclass(slots=True)
+class RuntimeState:
+    phase: Literal["tee_smoke", "swap_once", "integrated_execution", "strategy_live"]
+    status: Literal["idle", "running", "attempting_swap", "waiting_receipt", "succeeded", "failed", "terminated"]
+    attempts: int = 0
+    paused: bool = False
+    position: Literal["FLAT_USDC", "LONG_ETH"] = "FLAT_USDC"
+    last_signal: str | None = None
+    last_tx_hash: str | None = None
+    last_error: str | None = None
+    last_bar_close_ts: datetime | None = None
+    warmup_complete: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _serialize_value(asdict(self))
