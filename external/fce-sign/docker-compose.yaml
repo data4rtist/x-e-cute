@@ -1,0 +1,78 @@
+# Sign extension stack for Coston2.
+#
+# Copy .env.example to .env and fill in the values before running.
+# Copy config/proxy/extension_proxy.toml.example to
+#   config/proxy/extension_proxy.toml and fill in DB credentials.
+#
+# Usage:
+#   docker compose up -d
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save "" --appendonly no
+    ports:
+      - "${REDIS_BIND:-127.0.0.1:6383}:6379"
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  ext-proxy:
+    build:
+      context: proxy/
+      dockerfile: Dockerfile
+    volumes:
+      - ./config/proxy/extension_proxy.toml:/app/config/config.toml:ro
+    environment:
+      - PRIVATE_KEY=${PRIVATE_KEY:?Set PRIVATE_KEY in .env}
+    ports:
+      - "${EXT_PROXY_INTERNAL_BIND:-0.0.0.0:6675}:6663"
+      - "${EXT_PROXY_EXTERNAL_BIND:-0.0.0.0:6676}:6664"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:6663/healthy"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  extension-tee:
+    build:
+      context: ../..
+      dockerfile: external/fce-sign/${LANGUAGE:-go}/Dockerfile
+    env_file:
+      - .env
+    volumes:
+      - ../../logs:/app/logs
+    environment:
+      - INITIAL_OWNER=${INITIAL_OWNER:?Set INITIAL_OWNER in .env}
+      - EXTENSION_ID=${EXTENSION_ID:?Set EXTENSION_ID in .env}
+      - PROXY_URL=http://ext-proxy:6663
+      - SIGN_PORT=8882
+      - EXTENSION_PORT=8883
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ENABLE_XECUTE_RUNTIME=${ENABLE_XECUTE_RUNTIME:-1}
+      - XECUTE_RUNTIME_MODE=${XECUTE_RUNTIME_MODE:-integrated}
+      - XECUTE_WITH_CONTROL_API=${XECUTE_WITH_CONTROL_API:-1}
+      - CONTROL_HOST=0.0.0.0
+      - CONTROL_PORT=8787
+    ports:
+      - "${XECUTE_CONTROL_BIND:-127.0.0.1:8787}:8787"
+    depends_on:
+      ext-proxy:
+        condition: service_healthy
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate --url http://ext-proxy:6664
+    depends_on:
+      ext-proxy:
+        condition: service_healthy
+    profiles:
+      - cloudflare

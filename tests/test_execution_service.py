@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from flare_uniswap_strategy.config import load_config
+from flare_uniswap_strategy.config import NATIVE_TOKEN_ADDRESS, load_config
 from flare_uniswap_strategy.execution.service import ExecutionService
 from flare_uniswap_strategy.execution.uniswap_api import UniswapApiError
 from flare_uniswap_strategy.models import (
@@ -12,6 +12,7 @@ from flare_uniswap_strategy.models import (
     ReceiptResult,
     RuntimeState,
     Signal,
+    SwapIntent,
     SwapPayload,
     TxRequest,
 )
@@ -23,13 +24,21 @@ class FakeApiClient:
         self.approval_required = False
         self.quote_failure = None
         self.swap_failure = None
+        self.swap_tx_request = None
 
     def check_approval(self, _intent):
         if not self.approval_required:
             return ApprovalPayload(False, None, {})
         return ApprovalPayload(
             True,
-            TxRequest(to="0x0000000000000000000000000000000000000001", data="0x01", value=0),
+            TxRequest(
+                to="0x0000000000000000000000000000000000000001",
+                data="0x01",
+                value=0,
+                gas=21000,
+                max_fee_per_gas=1,
+                max_priority_fee_per_gas=1,
+            ),
             {"approval": True},
         )
 
@@ -46,18 +55,19 @@ class FakeApiClient:
             route_type="CLASSIC",
         )
 
-    def swap(self, _intent, _quote):
+    def swap(self, intent, _quote):
         if self.swap_failure is not None:
             raise self.swap_failure
+        tx_request = self.swap_tx_request or TxRequest(
+            to="0x0000000000000000000000000000000000000002",
+            data="0x02",
+            value=intent.amount_in_units if intent.token_in.lower() == NATIVE_TOKEN_ADDRESS.lower() else 0,
+            gas=21000,
+            max_fee_per_gas=1,
+            max_priority_fee_per_gas=1,
+        )
         return SwapPayload(
-            tx_request=TxRequest(
-                to="0x0000000000000000000000000000000000000002",
-                data="0x02",
-                value=0,
-                gas=21000,
-                max_fee_per_gas=1,
-                max_priority_fee_per_gas=1,
-            ),
+            tx_request=tx_request,
             raw_response={"swap": True},
         )
 
@@ -124,6 +134,48 @@ class ExecutionServiceTests(unittest.TestCase):
         self.assertIsNotNone(result.tx_hash)
         self.assertGreaterEqual(len(journal.read_all()), 4)
 
+    def test_phase0_execution_fails_when_swap_would_consume_gas_reserve(self) -> None:
+        service, journal = self.make_service()
+        service.wallet.balance_wei = 2 * 10**15
+        result = service.execute_phase0_swap()
+        self.assertEqual(result.receipt_status, "failed")
+        self.assertIn("insufficient native balance for broadcast", result.error)
+        error_event = next(event for event in journal.read_all() if event["event"] == "execution_error")
+        self.assertEqual(error_event["stage"], "broadcast")
+
+    def test_direct_native_intent_fails_when_it_exceeds_tradeable_balance(self) -> None:
+        service, journal = self.make_service()
+        result = service.execute_intent(
+            SwapIntent(
+                token_in=service.config.native_token_address,
+                token_out=service.config.usdc_token_address,
+                amount_in_units=service.wallet.balance_wei,
+                slippage_bps=service.config.slippage_bps,
+                chain_id=service.config.sepolia_chain_id,
+                swapper=service.wallet.address,
+            )
+        )
+        self.assertEqual(result.receipt_status, "failed")
+        self.assertIn("native-input swap exceeds tradeable balance", result.error)
+        error_event = next(event for event in journal.read_all() if event["event"] == "execution_error")
+        self.assertEqual(error_event["stage"], "intent_validation")
+
+    def test_phase0_execution_fails_when_native_swap_tx_value_mismatches_intent(self) -> None:
+        service, journal = self.make_service()
+        service.api_client.swap_tx_request = TxRequest(
+            to="0x0000000000000000000000000000000000000002",
+            data="0x02",
+            value=0,
+            gas=21000,
+            max_fee_per_gas=1,
+            max_priority_fee_per_gas=1,
+        )
+        result = service.execute_phase0_swap()
+        self.assertEqual(result.receipt_status, "failed")
+        self.assertIn("native-input swap tx value mismatch", result.error)
+        error_event = next(event for event in journal.read_all() if event["event"] == "execution_error")
+        self.assertEqual(error_event["stage"], "broadcast")
+
     def test_demo_buy_intent_uses_configured_small_usdc_size(self) -> None:
         service, _ = self.make_service()
         service.wallet.usdc_balance = 5_000_000
@@ -152,7 +204,7 @@ class ExecutionServiceTests(unittest.TestCase):
         service, _ = self.make_service()
         service.wallet.balance_wei = 2 * 10**15
         state = RuntimeState(phase="strategy_demo", status="running")
-        state.metadata["demo_inventory_eth_units"] = 10**15
+        state.metadata["demo_inventory_eth_units"] = (10**15) - 21_000
         result = service.execute_demo_swap("SELL_ETH", state, reference_price=Decimal("2000"))
         self.assertEqual(result.receipt_status, "confirmed")
         self.assertEqual(state.metadata["demo_inventory_eth_units"], 0)
@@ -190,17 +242,17 @@ class ExecutionServiceTests(unittest.TestCase):
     def test_rebalance_signal_sells_only_tradeable_eth(self) -> None:
         service, journal = self.make_service()
         service.wallet.balance_wei = 2 * 10**15
-        service.wallet.usdc_balance = 0
+        service.wallet.usdc_balance = 2_000_000
         state = RuntimeState(phase="strategy_live", status="running", position="LONG_ETH")
         result = service.execute_signal(
-            Signal("REBALANCE", "target", target_allocation=Decimal("0"), reference_price=Decimal("2000")),
+            Signal("REBALANCE", "target", target_allocation=Decimal("0.25"), reference_price=Decimal("2000")),
             state,
         )
         self.assertEqual(result.receipt_status, "confirmed")
         events = journal.read_all()
         intent_event = next(event for event in events if event["event"] == "swap_intent")
         self.assertEqual(intent_event["intent"]["token_in"], service.config.native_token_address)
-        self.assertEqual(intent_event["intent"]["amount_in_units"], 10**15)
+        self.assertEqual(intent_event["intent"]["amount_in_units"], 5 * 10**14)
 
     def test_rebalance_signal_skips_when_within_tolerance(self) -> None:
         service, journal = self.make_service()
@@ -219,6 +271,56 @@ class ExecutionServiceTests(unittest.TestCase):
         self.assertEqual(result.receipt_status, "skipped")
         plan_event = next(event for event in journal.read_all() if event["event"] == "rebalance_plan")
         self.assertEqual(plan_event["plan"]["skip_reason"], "within_tolerance")
+
+    def test_rebalance_signal_buys_eth_for_gas_when_below_reserve(self) -> None:
+        service, journal = self.make_service()
+        service.wallet.balance_wei = 8 * 10**14
+        service.wallet.usdc_balance = 2_000_000
+        state = RuntimeState(phase="strategy_live", status="running")
+        result = service.execute_signal(
+            Signal("REBALANCE", "target", target_allocation=Decimal("0"), reference_price=Decimal("2000")),
+            state,
+        )
+        self.assertEqual(result.receipt_status, "confirmed")
+        plan_event = next(event for event in journal.read_all() if event["event"] == "rebalance_plan")
+        self.assertEqual(plan_event["plan"]["side"], "BUY_ETH_FOR_GAS")
+        self.assertEqual(plan_event["plan"]["intent"]["amount_in_units"], 500_000)
+
+    def test_rebalance_signal_fails_before_broadcast_when_native_gas_is_insufficient(self) -> None:
+        service, journal = self.make_service()
+        service.wallet.balance_wei = 20_000
+        service.wallet.usdc_balance = 2_000_000
+        state = RuntimeState(phase="strategy_live", status="running")
+        result = service.execute_signal(
+            Signal("REBALANCE", "target", target_allocation=Decimal("1"), reference_price=Decimal("2000")),
+            state,
+        )
+        self.assertEqual(result.receipt_status, "failed")
+        self.assertIn("insufficient native balance for broadcast", result.error)
+        error_event = next(event for event in journal.read_all() if event["event"] == "execution_error")
+        self.assertEqual(error_event["stage"], "broadcast")
+
+    def test_rebalance_signal_fails_when_swap_gas_metadata_is_missing(self) -> None:
+        service, journal = self.make_service()
+        service.wallet.balance_wei = 10**15
+        service.wallet.usdc_balance = 2_000_000
+        service.api_client.swap_tx_request = TxRequest(
+            to="0x0000000000000000000000000000000000000002",
+            data="0x02",
+            value=0,
+            gas=21000,
+            max_fee_per_gas=None,
+            max_priority_fee_per_gas=1,
+        )
+        state = RuntimeState(phase="strategy_live", status="running")
+        result = service.execute_signal(
+            Signal("REBALANCE", "target", target_allocation=Decimal("1"), reference_price=Decimal("2000")),
+            state,
+        )
+        self.assertEqual(result.receipt_status, "failed")
+        self.assertIn("transaction missing max fee per gas", result.error)
+        error_event = next(event for event in journal.read_all() if event["event"] == "execution_error")
+        self.assertEqual(error_event["stage"], "broadcast")
 
     def test_rebalance_signal_fails_gracefully_when_quote_is_unusable(self) -> None:
         service, journal = self.make_service()

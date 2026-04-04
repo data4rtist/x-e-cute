@@ -1,0 +1,5 @@
+.env
+config/proxy/extension_proxy.toml
+
+__pycache__/
+*.pyc

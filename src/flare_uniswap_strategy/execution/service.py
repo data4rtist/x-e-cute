@@ -219,9 +219,11 @@ class ExecutionService:
         approval_tx_hash: str | None = None
         tx_hash: str | None = None
         quote = None
-        stage = "approval_check"
+        stage = "intent_validation"
         try:
+            self._ensure_native_intent_respects_reserve(intent)
             if intent.token_in.lower() != NATIVE_TOKEN_ADDRESS.lower():
+                stage = "approval_check"
                 self._trace_event(
                     trace_id,
                     "approval_check",
@@ -238,6 +240,7 @@ class ExecutionService:
                 )
                 if approval.approval_required and approval.tx_request is not None:
                     stage = "approval_submit"
+                    self._ensure_sufficient_native_balance("approval", approval.tx_request)
                     self._trace_event(
                         trace_id,
                         "approval_submit",
@@ -338,6 +341,7 @@ class ExecutionService:
                 },
             )
             stage = "broadcast"
+            self._ensure_sufficient_native_balance("broadcast", swap_payload.tx_request, intent=intent)
             self._trace_event(
                 trace_id,
                 "broadcast",
@@ -575,6 +579,7 @@ class ExecutionService:
         portfolio_value_usdc = snapshot["portfolio_value_usdc"]
         delta_allocation = target_allocation - actual_allocation
         delta_value_usdc = portfolio_value_usdc * delta_allocation
+        gas_top_up_usdc_units = self._gas_top_up_usdc_units(snapshot, reference_price)
 
         plan: dict[str, object] = {
             "snapshot": snapshot,
@@ -590,18 +595,30 @@ class ExecutionService:
             plan["skip_reason"] = "empty_portfolio"
             return plan
 
-        if abs(delta_allocation) < self._allocation_tolerance():
+        if delta_value_usdc <= 0 and gas_top_up_usdc_units > 0:
+            plan["side"] = "BUY_ETH_FOR_GAS"
+            plan["intent"] = SwapIntent(
+                token_in=self.config.usdc_token_address,
+                token_out=self.config.native_token_address,
+                amount_in_units=min(snapshot["usdc_units"], gas_top_up_usdc_units),
+                slippage_bps=self.config.slippage_bps,
+                chain_id=self.config.sepolia_chain_id,
+                swapper=self.wallet.address,
+            )
+            return plan
+
+        if abs(delta_allocation) < self._allocation_tolerance() and gas_top_up_usdc_units <= 0:
             plan["skip_reason"] = "within_tolerance"
             return plan
 
-        if abs(delta_value_usdc) < self.config.min_rebalance_trade_usdc:
+        if abs(delta_value_usdc) < self.config.min_rebalance_trade_usdc and gas_top_up_usdc_units <= 0:
             plan["skip_reason"] = "below_min_trade"
             return plan
 
         if delta_value_usdc > 0:
             amount_units = min(
                 snapshot["usdc_units"],
-                self._usdc_to_units(delta_value_usdc),
+                max(self._usdc_to_units(delta_value_usdc), gas_top_up_usdc_units),
             )
             if amount_units <= 0:
                 plan["skip_reason"] = "insufficient_usdc"
@@ -643,7 +660,9 @@ class ExecutionService:
 
     def _portfolio_snapshot(self, reference_price: Decimal) -> dict[str, object]:
         native_balance_wei = self.wallet.native_balance_wei()
-        tradeable_eth_units = max(0, native_balance_wei - self._gas_reserve_wei())
+        gas_reserve_wei = self._gas_reserve_wei()
+        tradeable_eth_units = max(0, native_balance_wei - gas_reserve_wei)
+        gas_deficit_wei = max(0, gas_reserve_wei - native_balance_wei)
         usdc_units = self.wallet.erc20_balance(self.config.usdc_token_address)
         eth_value_usdc = self._eth_value_usdc(tradeable_eth_units, reference_price)
         usdc_value_usdc = self._usdc_from_units(usdc_units)
@@ -655,7 +674,8 @@ class ExecutionService:
             "reference_price": reference_price,
             "native_balance_wei": native_balance_wei,
             "tradeable_eth_units": tradeable_eth_units,
-            "gas_reserve_wei": self._gas_reserve_wei(),
+            "gas_reserve_wei": gas_reserve_wei,
+            "gas_deficit_wei": gas_deficit_wei,
             "usdc_units": usdc_units,
             "eth_value_usdc": eth_value_usdc,
             "usdc_value_usdc": usdc_value_usdc,
@@ -671,6 +691,7 @@ class ExecutionService:
     ) -> None:
         actual_allocation = Decimal(snapshot["actual_allocation"])
         state.metadata["gas_reserve_wei"] = snapshot["gas_reserve_wei"]
+        state.metadata["gas_deficit_wei"] = snapshot["gas_deficit_wei"]
         state.metadata["tradeable_eth_units"] = snapshot["tradeable_eth_units"]
         state.metadata["managed_eth_units"] = snapshot["tradeable_eth_units"]
         state.metadata["native_balance_wei"] = snapshot["native_balance_wei"]
@@ -710,6 +731,7 @@ class ExecutionService:
             "native_balance_wei": snapshot["native_balance_wei"],
             "tradeable_eth_units": snapshot["tradeable_eth_units"],
             "gas_reserve_wei": snapshot["gas_reserve_wei"],
+            "gas_deficit_wei": snapshot["gas_deficit_wei"],
             "usdc_units": snapshot["usdc_units"],
             "eth_value_usdc": str(snapshot["eth_value_usdc"]),
             "usdc_value_usdc": str(snapshot["usdc_value_usdc"]),
@@ -740,3 +762,56 @@ class ExecutionService:
 
     def _clamp_allocation(self, value: Decimal) -> Decimal:
         return min(Decimal(1), max(Decimal(0), value))
+
+    def _ensure_native_intent_respects_reserve(self, intent: SwapIntent) -> None:
+        if intent.token_in.lower() != self.config.native_token_address.lower():
+            return
+
+        tradeable_wei = self._tradeable_native_balance_wei()
+        if intent.amount_in_units > tradeable_wei:
+            raise RuntimeError(
+                "native-input swap exceeds tradeable balance: "
+                f"intent {intent.amount_in_units} wei, max {tradeable_wei} wei after gas reserve"
+            )
+
+    def _ensure_sufficient_native_balance(self, stage: str, tx_request, *, intent: SwapIntent | None = None) -> None:
+        required_wei = self._native_cost_upper_bound_wei(tx_request, intent=intent)
+        available_wei = self.wallet.native_balance_wei()
+        if available_wei < required_wei:
+            raise RuntimeError(
+                f"insufficient native balance for {stage}: require {required_wei} wei, have {available_wei} wei"
+            )
+
+    def _gas_top_up_usdc_units(self, snapshot: dict[str, object], reference_price: Decimal) -> int:
+        gas_deficit_wei = int(snapshot["gas_deficit_wei"])
+        if gas_deficit_wei <= 0:
+            return 0
+
+        usdc_units = int(snapshot["usdc_units"])
+        if usdc_units <= 0:
+            return 0
+
+        gas_deficit_value_usdc = self._eth_value_usdc(gas_deficit_wei, reference_price)
+        target_value_usdc = max(self.config.min_rebalance_trade_usdc, gas_deficit_value_usdc)
+        return min(usdc_units, self._usdc_to_units(target_value_usdc))
+
+    def _native_cost_upper_bound_wei(self, tx_request, *, intent: SwapIntent | None = None) -> int:
+        gas_limit = tx_request.gas
+        if gas_limit is None or int(gas_limit) <= 0:
+            raise RuntimeError("transaction missing gas limit")
+
+        max_fee_per_gas = tx_request.max_fee_per_gas
+        if max_fee_per_gas is None or int(max_fee_per_gas) <= 0:
+            raise RuntimeError("transaction missing max fee per gas")
+
+        value_wei = int(tx_request.value)
+        gas_cost_wei = int(gas_limit) * int(max_fee_per_gas)
+        if intent is not None and intent.token_in.lower() == self.config.native_token_address.lower():
+            expected_value_wei = int(intent.amount_in_units)
+            if value_wei != expected_value_wei:
+                raise RuntimeError(
+                    "native-input swap tx value mismatch: "
+                    f"expected {expected_value_wei} wei, got {value_wei} wei"
+                )
+            return value_wei + gas_cost_wei + self._gas_reserve_wei()
+        return value_wei + gas_cost_wei

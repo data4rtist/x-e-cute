@@ -1,0 +1,17 @@
+.env.local
+
+# Local operator state and secrets
+external/fce-sign/.env
+external/fce-sign/config/proxy/extension_proxy.toml
+
+# Runtime output
+logs/*.jsonl
+logs/*.log
+
+# Local tooling junk
+.venv/
+.DS_Store
+.idea/
+.pytest_cache/
+__pycache__/
+*.pyc
