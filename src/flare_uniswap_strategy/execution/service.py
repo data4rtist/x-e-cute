@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Callable
+from uuid import uuid4
 
 from flare_uniswap_strategy.config import AppConfig, NATIVE_TOKEN_ADDRESS
+from flare_uniswap_strategy.execution.uniswap_api import (
+    FORCED_UNISWAP_PROTOCOLS,
+    UniswapApiError,
+)
 from flare_uniswap_strategy.models import ExecutionResult, RuntimeState, Signal, SwapIntent
 from flare_uniswap_strategy.reporting.journal import JsonlJournal
 
@@ -57,7 +63,7 @@ class ExecutionService:
 
     def execute_phase0_swap(self) -> ExecutionResult:
         intent = self.build_phase0_intent()
-        return self.execute_intent(intent)
+        return self.execute_intent(intent, trace_id=self._new_trace_id(), origin="phase0_swap")
 
     def execute_signal(self, signal: Signal, state: RuntimeState) -> ExecutionResult:
         if signal.action != "REBALANCE":
@@ -65,66 +71,241 @@ class ExecutionService:
         if signal.reference_price is None or signal.target_allocation is None:
             raise ValueError("REBALANCE signal requires reference_price and target_allocation")
 
+        trace_id = self._new_trace_id()
+        self._trace_event(
+            trace_id,
+            "signal_received",
+            "started",
+            input_payload={
+                "signal": signal.to_dict(),
+                "state_before": state.to_dict(),
+            },
+        )
         self._apply_signal_context(signal, state)
         plan = self._build_rebalance_plan(signal)
         self._apply_snapshot(plan["snapshot"], state, signal.target_allocation)
         self.journal.append({"event": "rebalance_plan", "plan": self._serialize_plan(plan)})
+        self._trace_event(
+            trace_id,
+            "rebalance_plan",
+            "completed",
+            input_payload={"signal": signal.to_dict()},
+            processed_payload={
+                "delta_allocation": self._stringify_decimal(plan["delta_allocation"]),
+                "delta_value_usdc": self._stringify_decimal(plan["delta_value_usdc"]),
+                "side": plan["side"],
+                "skip_reason": plan["skip_reason"],
+            },
+            output_payload={
+                "intent": plan["intent"].to_dict() if plan["intent"] is not None else None,
+                "snapshot": self._serialize_snapshot(plan["snapshot"]),
+            },
+        )
 
         if plan["intent"] is None:
-            return ExecutionResult(
+            result = ExecutionResult(
                 tx_hash=None,
                 receipt_status="skipped",
                 amount_in_units=0,
                 amount_out_units=None,
                 error=plan["skip_reason"],
             )
+            self._trace_event(
+                trace_id,
+                "signal_execution",
+                "skipped",
+                output_payload=result.to_dict(),
+            )
+            return result
 
-        result = self.execute_intent(plan["intent"])
+        result = self.execute_intent(plan["intent"], trace_id=trace_id, origin="strategy_signal")
         if result.receipt_status == "confirmed":
             refreshed_snapshot = self._portfolio_snapshot(signal.reference_price)
             self._apply_snapshot(refreshed_snapshot, state, signal.target_allocation)
+            self._trace_event(
+                trace_id,
+                "portfolio_refresh",
+                "completed",
+                output_payload=self._serialize_snapshot(refreshed_snapshot),
+            )
+        self._trace_event(
+            trace_id,
+            "signal_execution",
+            "completed" if result.receipt_status == "confirmed" else result.receipt_status,
+            output_payload=result.to_dict(),
+        )
         return result
 
-    def execute_intent(self, intent: SwapIntent) -> ExecutionResult:
+    def execute_intent(
+        self,
+        intent: SwapIntent,
+        *,
+        trace_id: str | None = None,
+        origin: str = "direct_intent",
+    ) -> ExecutionResult:
+        trace_id = trace_id or self._new_trace_id()
         self.journal.append({"event": "swap_intent", "intent": intent.to_dict()})
+        self._trace_event(
+            trace_id,
+            "intent_received",
+            "started",
+            input_payload={"origin": origin, "intent": intent.to_dict()},
+        )
 
         approval_tx_hash: str | None = None
-        if intent.token_in.lower() != NATIVE_TOKEN_ADDRESS.lower():
-            approval = self.api_client.check_approval(intent)
-            self.journal.append({"event": "approval_check", "approval": approval.to_dict()})
-            if approval.approval_required and approval.tx_request is not None:
-                approval_tx_hash = self.wallet.send_transaction(approval.tx_request)
-                self.journal.append(
-                    {"event": "approval_submitted", "tx_hash": approval_tx_hash}
-                )
-                approval_receipt = self.wallet.wait_for_receipt(
-                    approval_tx_hash, self.config.receipt_timeout_s
-                )
-                self.journal.append(
-                    {"event": "approval_receipt", "receipt": approval_receipt.to_dict()}
-                )
-                if not approval_receipt.success:
-                    return ExecutionResult(
-                        tx_hash=approval_tx_hash,
-                        approval_tx_hash=approval_tx_hash,
-                        receipt_status="failed",
-                        amount_in_units=intent.amount_in_units,
-                        amount_out_units=None,
-                        error="approval transaction failed",
-                        explorer_url=self.explorer_url_builder(approval_tx_hash),
-                    )
-
-        quote = self.api_client.quote(intent)
-        self.journal.append({"event": "quote_received", "quote": quote.to_dict()})
-
-        swap_payload = self.api_client.swap(intent, quote)
-        tx_hash = self.wallet.send_transaction(swap_payload.tx_request)
-        self.journal.append({"event": "tx_submitted", "tx_hash": tx_hash})
-
+        tx_hash: str | None = None
+        quote = None
+        stage = "approval_check"
         try:
+            if intent.token_in.lower() != NATIVE_TOKEN_ADDRESS.lower():
+                self._trace_event(
+                    trace_id,
+                    "approval_check",
+                    "started",
+                    input_payload=self._approval_request_payload(intent),
+                )
+                approval = self.api_client.check_approval(intent)
+                self.journal.append({"event": "approval_check", "approval": approval.to_dict()})
+                self._trace_event(
+                    trace_id,
+                    "approval_check",
+                    "completed",
+                    output_payload=approval.to_dict(),
+                )
+                if approval.approval_required and approval.tx_request is not None:
+                    stage = "approval_submit"
+                    self._trace_event(
+                        trace_id,
+                        "approval_submit",
+                        "started",
+                        input_payload=self._tx_request_summary(approval.tx_request),
+                    )
+                    approval_tx_hash = self.wallet.send_transaction(approval.tx_request)
+                    self.journal.append(
+                        {"event": "approval_submitted", "tx_hash": approval_tx_hash}
+                    )
+                    self._trace_event(
+                        trace_id,
+                        "approval_submit",
+                        "completed",
+                        output_payload={"tx_hash": approval_tx_hash},
+                    )
+                    stage = "approval_receipt"
+                    self._trace_event(
+                        trace_id,
+                        "approval_receipt",
+                        "started",
+                        input_payload={"tx_hash": approval_tx_hash, "timeout_s": self.config.receipt_timeout_s},
+                    )
+                    approval_receipt = self.wallet.wait_for_receipt(
+                        approval_tx_hash, self.config.receipt_timeout_s
+                    )
+                    self.journal.append(
+                        {"event": "approval_receipt", "receipt": approval_receipt.to_dict()}
+                    )
+                    self._trace_event(
+                        trace_id,
+                        "approval_receipt",
+                        "completed" if approval_receipt.success else "failed",
+                        output_payload=approval_receipt.to_dict(),
+                    )
+                    if not approval_receipt.success:
+                        return ExecutionResult(
+                            tx_hash=approval_tx_hash,
+                            approval_tx_hash=approval_tx_hash,
+                            receipt_status="failed",
+                            amount_in_units=intent.amount_in_units,
+                            amount_out_units=None,
+                            error="approval transaction failed",
+                            explorer_url=self.explorer_url_builder(approval_tx_hash),
+                        )
+
+            stage = "quote"
+            self._trace_event(
+                trace_id,
+                "quote",
+                "started",
+                input_payload=self._quote_request_payload(intent),
+            )
+            quote = self.api_client.quote(intent)
+            self.journal.append({"event": "quote_received", "quote": quote.to_dict()})
+            self._trace_event(
+                trace_id,
+                "quote",
+                "completed",
+                output_payload=self._quote_summary(quote),
+            )
+            if quote.tx_failure_reasons:
+                error = f"quote_tx_failure_reasons: {', '.join(quote.tx_failure_reasons)}"
+                self.journal.append({"event": "quote_rejected", "error": error})
+                self._trace_event(
+                    trace_id,
+                    "quote",
+                    "failed",
+                    processed_payload={"reason": "tx_failure_reasons"},
+                    output_payload=self._quote_summary(quote),
+                    error=error,
+                )
+                return ExecutionResult(
+                    tx_hash=None,
+                    approval_tx_hash=approval_tx_hash,
+                    receipt_status="failed",
+                    amount_in_units=intent.amount_in_units,
+                    amount_out_units=quote.amount_out_units,
+                    error=error,
+                )
+
+            stage = "swap"
+            swap_request = self._swap_request_payload(quote)
+            self._trace_event(
+                trace_id,
+                "swap_build",
+                "started",
+                input_payload=swap_request,
+            )
+            swap_payload = self.api_client.swap(intent, quote)
+            self._trace_event(
+                trace_id,
+                "swap_build",
+                "completed",
+                output_payload={
+                    "tx_request": self._tx_request_summary(swap_payload.tx_request),
+                    "request_id": quote.request_id,
+                },
+            )
+            stage = "broadcast"
+            self._trace_event(
+                trace_id,
+                "broadcast",
+                "started",
+                input_payload=self._tx_request_summary(swap_payload.tx_request),
+            )
+            tx_hash = self.wallet.send_transaction(swap_payload.tx_request)
+            self.journal.append({"event": "tx_submitted", "tx_hash": tx_hash})
+            self._trace_event(
+                trace_id,
+                "broadcast",
+                "completed",
+                output_payload={"tx_hash": tx_hash},
+            )
+
+            stage = "receipt"
+            self._trace_event(
+                trace_id,
+                "receipt",
+                "started",
+                input_payload={"tx_hash": tx_hash, "timeout_s": self.config.receipt_timeout_s},
+            )
             receipt = self.wallet.wait_for_receipt(tx_hash, self.config.receipt_timeout_s)
         except TimeoutError as exc:
             self.journal.append({"event": "receipt_timeout", "tx_hash": tx_hash, "error": str(exc)})
+            self._trace_event(
+                trace_id,
+                "receipt",
+                "timeout",
+                input_payload={"tx_hash": tx_hash},
+                error=str(exc),
+            )
             return ExecutionResult(
                 tx_hash=tx_hash,
                 approval_tx_hash=approval_tx_hash,
@@ -134,9 +315,40 @@ class ExecutionService:
                 error=str(exc),
                 explorer_url=self.explorer_url_builder(tx_hash),
             )
+        except Exception as exc:
+            self.journal.append(
+                {
+                    "event": "execution_error",
+                    "stage": stage,
+                    "error": str(exc),
+                    "tx_hash": tx_hash,
+                }
+            )
+            self._trace_event(
+                trace_id,
+                stage if stage != "swap" else "swap_build",
+                "failed",
+                input_payload={"tx_hash": tx_hash},
+                error=self._format_exception(exc),
+            )
+            return ExecutionResult(
+                tx_hash=tx_hash,
+                approval_tx_hash=approval_tx_hash,
+                receipt_status="failed",
+                amount_in_units=intent.amount_in_units,
+                amount_out_units=quote.amount_out_units if quote is not None else None,
+                error=f"{stage}: {exc}",
+                explorer_url=self.explorer_url_builder(tx_hash) if tx_hash else None,
+            )
 
         self.journal.append({"event": "receipt_result", "receipt": receipt.to_dict()})
         if receipt.success:
+            self._trace_event(
+                trace_id,
+                "receipt",
+                "confirmed",
+                output_payload=receipt.to_dict(),
+            )
             return ExecutionResult(
                 tx_hash=tx_hash,
                 approval_tx_hash=approval_tx_hash,
@@ -145,6 +357,13 @@ class ExecutionService:
                 amount_out_units=quote.amount_out_units,
                 explorer_url=self.explorer_url_builder(tx_hash),
             )
+        self._trace_event(
+            trace_id,
+            "receipt",
+            "failed",
+            output_payload=receipt.to_dict(),
+            error="swap receipt status was 0",
+        )
         return ExecutionResult(
             tx_hash=tx_hash,
             approval_tx_hash=approval_tx_hash,
@@ -154,6 +373,125 @@ class ExecutionService:
             error="swap receipt status was 0",
             explorer_url=self.explorer_url_builder(tx_hash),
         )
+
+    def _new_trace_id(self) -> str:
+        return f"trace-{datetime.now(timezone.utc).strftime('%H%M%S')}-{uuid4().hex[:8]}"
+
+    def _trace_event(
+        self,
+        trace_id: str,
+        stage: str,
+        status: str,
+        *,
+        input_payload: dict | None = None,
+        processed_payload: dict | None = None,
+        output_payload: dict | None = None,
+        error: str | None = None,
+    ) -> None:
+        payload: dict[str, object] = {
+            "event": "execution_trace",
+            "trace_id": trace_id,
+            "stage": stage,
+            "status": status,
+        }
+        if input_payload is not None:
+            payload["input"] = input_payload
+        if processed_payload is not None:
+            payload["processed"] = processed_payload
+        if output_payload is not None:
+            payload["output"] = output_payload
+        if error is not None:
+            payload["error"] = error
+        self.journal.append(payload)
+
+    def _approval_request_payload(self, intent: SwapIntent) -> dict[str, object]:
+        return {
+            "chainId": intent.chain_id,
+            "token": intent.token_in,
+            "amount": str(intent.amount_in_units),
+            "walletAddress": intent.swapper,
+        }
+
+    def _quote_request_payload(self, intent: SwapIntent) -> dict[str, object]:
+        return {
+            "type": "EXACT_INPUT",
+            "amount": str(intent.amount_in_units),
+            "tokenInChainId": intent.chain_id,
+            "tokenOutChainId": intent.chain_id,
+            "tokenIn": intent.token_in,
+            "tokenOut": intent.token_out,
+            "swapper": intent.swapper,
+            "generatePermitAsTransaction": False,
+            "slippageTolerance": intent.slippage_bps / 100,
+            "routingPreference": "BEST_PRICE",
+            "protocols": list(FORCED_UNISWAP_PROTOCOLS),
+            "urgency": "urgent",
+        }
+
+    def _swap_request_payload(self, quote) -> dict[str, object]:
+        return {
+            "quote_request_id": quote.request_id,
+            "urgency": "urgent",
+            "refreshGasPrice": True,
+            "simulateTransaction": True,
+            "route_type": quote.route_type,
+            "tx_failure_reasons": list(quote.tx_failure_reasons),
+        }
+
+    def _quote_summary(self, quote) -> dict[str, object]:
+        raw_quote = quote.raw_quote
+        route = raw_quote.get("route") or []
+        route_legs = []
+        if route:
+            for leg in route[0][:3]:
+                if isinstance(leg, dict):
+                    route_legs.append(
+                        {
+                            "type": leg.get("type"),
+                            "fee": leg.get("fee"),
+                            "tokenIn": (leg.get("tokenIn") or {}).get("symbol"),
+                            "tokenOut": (leg.get("tokenOut") or {}).get("symbol"),
+                            "address": leg.get("address"),
+                        }
+                    )
+        return {
+            "request_id": quote.request_id,
+            "quote_id": raw_quote.get("quoteId"),
+            "amount_in_units": quote.amount_in_units,
+            "amount_out_units": quote.amount_out_units,
+            "min_amount_out_units": quote.min_amount_out_units,
+            "route_type": quote.route_type,
+            "tx_failure_reasons": list(quote.tx_failure_reasons),
+            "gas_fee": raw_quote.get("gasFee"),
+            "gas_fee_usd": raw_quote.get("gasFeeUSD"),
+            "price_impact": raw_quote.get("priceImpact"),
+            "route_legs": route_legs,
+        }
+
+    def _tx_request_summary(self, tx_request) -> dict[str, object]:
+        return {
+            "to": tx_request.to,
+            "value": tx_request.value,
+            "gas": tx_request.gas,
+            "max_fee_per_gas": tx_request.max_fee_per_gas,
+            "max_priority_fee_per_gas": tx_request.max_priority_fee_per_gas,
+            "data_prefix": (tx_request.data or "0x")[:18],
+        }
+
+    def _format_exception(self, exc: Exception) -> str:
+        if isinstance(exc, UniswapApiError):
+            detail = str(exc)
+            if exc.status_code is not None:
+                detail = f"{detail} [status={exc.status_code}]"
+            if exc.response_text:
+                detail = f"{detail} response={exc.response_text[:300]}"
+            return detail
+        return str(exc)
+
+    def _stringify_decimal(self, value) -> str | None:
+        if value is None:
+            return None
+        return str(value)
 
     def _apply_signal_context(self, signal: Signal, state: RuntimeState) -> None:
         state.metadata["reference_price"] = signal.reference_price
@@ -299,17 +637,20 @@ class ExecutionService:
             "side": plan["side"],
             "skip_reason": plan["skip_reason"],
             "intent": intent.to_dict() if isinstance(intent, SwapIntent) else None,
-            "snapshot": {
-                "reference_price": str(snapshot["reference_price"]),
-                "native_balance_wei": snapshot["native_balance_wei"],
-                "tradeable_eth_units": snapshot["tradeable_eth_units"],
-                "gas_reserve_wei": snapshot["gas_reserve_wei"],
-                "usdc_units": snapshot["usdc_units"],
-                "eth_value_usdc": str(snapshot["eth_value_usdc"]),
-                "usdc_value_usdc": str(snapshot["usdc_value_usdc"]),
-                "portfolio_value_usdc": str(snapshot["portfolio_value_usdc"]),
-                "actual_allocation": str(snapshot["actual_allocation"]),
-            },
+            "snapshot": self._serialize_snapshot(snapshot),
+        }
+
+    def _serialize_snapshot(self, snapshot: dict[str, object]) -> dict[str, object]:
+        return {
+            "reference_price": str(snapshot["reference_price"]),
+            "native_balance_wei": snapshot["native_balance_wei"],
+            "tradeable_eth_units": snapshot["tradeable_eth_units"],
+            "gas_reserve_wei": snapshot["gas_reserve_wei"],
+            "usdc_units": snapshot["usdc_units"],
+            "eth_value_usdc": str(snapshot["eth_value_usdc"]),
+            "usdc_value_usdc": str(snapshot["usdc_value_usdc"]),
+            "portfolio_value_usdc": str(snapshot["portfolio_value_usdc"]),
+            "actual_allocation": str(snapshot["actual_allocation"]),
         }
 
     def _eth_to_wei(self, amount_eth: Decimal) -> int:

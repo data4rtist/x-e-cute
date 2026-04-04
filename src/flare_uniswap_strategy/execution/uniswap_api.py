@@ -14,6 +14,8 @@ from flare_uniswap_strategy.models import (
     TxRequest,
 )
 
+FORCED_UNISWAP_PROTOCOLS = ["V3"]
+
 
 def _to_int(value: Any, default: int = 0) -> int:
     if value in (None, ""):
@@ -28,6 +30,17 @@ def _to_int(value: Any, default: int = 0) -> int:
 class UniswapApiError(RuntimeError):
     """Raised when the Uniswap Trading API returns an unexpected response."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        response_text: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.response_text = response_text
+
 
 class UniswapApiClient:
     def __init__(self, base_url: str, api_key: str | None, timeout_s: int = 30) -> None:
@@ -40,8 +53,12 @@ class UniswapApiClient:
         if not self.api_key:
             raise UniswapApiError("UNISWAP_API_KEY is required for live swap requests")
         return {
+            "Accept": "application/json",
             "Content-Type": "application/json",
             "x-api-key": self.api_key,
+            # This bot uses explicit approval transactions instead of Permit2 signatures.
+            "x-permit2-disabled": "true",
+            "x-universal-router-version": "2.0",
         }
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -53,7 +70,9 @@ class UniswapApiClient:
         )
         if response.status_code >= 400:
             raise UniswapApiError(
-                f"Uniswap API {path} failed with {response.status_code}: {response.text[:400]}"
+                f"Uniswap API {path} failed with {response.status_code}: {response.text[:400]}",
+                status_code=response.status_code,
+                response_text=response.text[:4000],
             )
         data = response.json()
         if not isinstance(data, dict):
@@ -71,11 +90,8 @@ class UniswapApiClient:
             "walletAddress": intent.swapper,
         }
         response = self._post("/check_approval", payload)
-        approval = response.get("approval")
-        tx = response.get("approvalTransaction")
-        if approval and not tx:
-            return ApprovalPayload(approval_required=False, tx_request=None, raw_response=response)
-        if not tx:
+        tx = response.get("approvalTransaction") or response.get("approval")
+        if not isinstance(tx, dict):
             return ApprovalPayload(approval_required=False, tx_request=None, raw_response=response)
         return ApprovalPayload(
             approval_required=True,
@@ -95,7 +111,7 @@ class UniswapApiClient:
             "generatePermitAsTransaction": False,
             "slippageTolerance": intent.slippage_bps / 100,
             "routingPreference": "BEST_PRICE",
-            "protocols": ["V2", "V3", "V4"],
+            "protocols": FORCED_UNISWAP_PROTOCOLS,
             "urgency": "urgent",
         }
         response = self._post("/quote", payload)
@@ -114,12 +130,14 @@ class UniswapApiClient:
             amount_out_units=amount_out_units,
             min_amount_out_units=min_amount_out_units,
             route_type=str(response.get("routing", "CLASSIC")),
+            tx_failure_reasons=_extract_tx_failure_reasons(quote),
         )
 
     def swap(self, intent: SwapIntent, quote: QuotePayload) -> SwapPayload:
         payload = {
             "quote": quote.raw_quote,
             "urgency": "urgent",
+            "refreshGasPrice": True,
             "simulateTransaction": True,
             "deadline": int(time.time()) + 600,
         }
@@ -163,6 +181,13 @@ def _extract_min_amount_out(quote: dict[str, Any], default: int) -> int:
             if min_amount not in (None, ""):
                 return _to_int(min_amount)
     return default
+
+
+def _extract_tx_failure_reasons(quote: dict[str, Any]) -> list[str]:
+    reasons = quote.get("txFailureReasons") or []
+    if not isinstance(reasons, list):
+        return []
+    return [str(reason) for reason in reasons if reason not in (None, "")]
 
 
 def _parse_tx_request(raw_tx: dict[str, Any]) -> TxRequest:

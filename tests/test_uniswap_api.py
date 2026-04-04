@@ -2,6 +2,7 @@ import unittest
 
 from flare_uniswap_strategy.config import load_config
 from flare_uniswap_strategy.execution.uniswap_api import (
+    FORCED_UNISWAP_PROTOCOLS,
     UniswapApiClient,
     UniswapApiError,
     build_uniswap_client,
@@ -75,6 +76,26 @@ class UniswapApiClientTests(unittest.TestCase):
         self.assertEqual(approval.tx_request.to, "0x0000000000000000000000000000000000000001")
         self.assertEqual(approval.tx_request.gas, 21000)
 
+    def test_check_approval_maps_approval_field(self) -> None:
+        client = _FakeUniswapApiClient()
+        client.responses["/check_approval"] = {
+            "approval": {
+                "to": "0x0000000000000000000000000000000000000003",
+                "data": "0x03",
+                "value": "0x0",
+                "gasLimit": "0x5208",
+            }
+        }
+        approval = client.check_approval(
+            self.make_intent(
+                "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238",
+                "0x0000000000000000000000000000000000000000",
+                1_000_000,
+            )
+        )
+        self.assertTrue(approval.approval_required)
+        self.assertEqual(approval.tx_request.to, "0x0000000000000000000000000000000000000003")
+
     def test_quote_maps_response(self) -> None:
         client = _FakeUniswapApiClient()
         client.responses["/quote"] = {
@@ -83,6 +104,7 @@ class UniswapApiClientTests(unittest.TestCase):
             "quote": {
                 "output": {"amount": "456"},
                 "aggregatedOutputs": [{"minAmount": "450"}],
+                "txFailureReasons": ["SIMULATION_ERROR"],
             },
         }
         quote = client.quote(
@@ -95,7 +117,16 @@ class UniswapApiClientTests(unittest.TestCase):
         self.assertEqual(quote.request_id, "req-1")
         self.assertEqual(quote.amount_out_units, 456)
         self.assertEqual(quote.min_amount_out_units, 450)
+        self.assertEqual(quote.tx_failure_reasons, ["SIMULATION_ERROR"])
         self.assertEqual(client.last_call["path"], "/quote")
+        self.assertEqual(client.last_call["payload"]["protocols"], FORCED_UNISWAP_PROTOCOLS)
+        self.assertEqual(client.last_call["payload"]["routingPreference"], "BEST_PRICE")
+
+    def test_headers_disable_permit2(self) -> None:
+        client = _FakeUniswapApiClient()
+        headers = client._headers()
+        self.assertEqual(headers["x-permit2-disabled"], "true")
+        self.assertEqual(headers["x-universal-router-version"], "2.0")
 
     def test_swap_maps_response(self) -> None:
         client = _FakeUniswapApiClient()
