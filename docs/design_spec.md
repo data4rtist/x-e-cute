@@ -1,1091 +1,544 @@
-## 1. Objective
+# Flare × Uniswap Strategy Framework — Design Document (Doc 1)
 
-Build a **Python 3.10-compatible**, **testnet-first**, **developer-facing** framework for running an **autonomous ETH-centric trading strategy** inside a **Flare FCC extension** and executing real swaps through the **Uniswap Trading API** on **Ethereum Sepolia**.
+Version: 1.1  
+Status: Draft / Approved for transition to Doc 2  
+Project type: ETHGlobal Cannes 2026 hackathon POC  
+Primary language target: Python 3.10 compatibility baseline
 
 ---
 
-## 2. Locked POC decisions
+## 1. Document purpose
 
-### 2.1 Runtime and language
-- **Compatibility baseline:** Python **3.10.x** for robustness
-- **CI matrix:** Python 3.10 + the actual interpreter version present in the FCC runtime image
-- **Runtime model:** the FCC extension process starts:
-  1. the normal FCC HTTP server
-  2. one background worker thread for autonomous trading
-- **No external orchestration bot** is part of the hot path
+This document defines the **high-level design** for a developer-facing framework that runs an autonomous **ETH/USDC directional trading strategy** inside a **Flare Confidential Compute (FCC)** runtime and executes real swaps through the **Uniswap Trading API** on a supported EVM testnet.
 
-### 2.2 Chains
-- **Execution chain:** Ethereum Sepolia
-- **Control / data / optional verification chain:** Flare Coston2
+This is **Doc 1** in a three-document stack:
 
-### 2.3 Market and assets
-This POC is **ETH-centric**, not literally “ETH-only” in the accounting sense.
+1. **Design Document** — purpose, problem, architecture, stack, trust model, boundaries.
+2. **System Implementation Specification** — phased engineering plan, module boundaries, test strategy, acceptance criteria.
+3. **Component-Level Build Specifications** — exact interfaces, schemas, method signatures, and per-component implementation contracts.
 
-The strategy trades a **single risk asset**:
-- **ETH**
+This document intentionally stays above function-level design.
 
-Against a **single quote/cash asset**:
-- configurable `QUOTE_ASSET`
-- default preference order is an allowlist determined during testnet preflight
-- first candidate can be USDC, but the final quote asset is whichever allowlisted asset has a stable, repeatable, live quote route on Sepolia
+---
 
-### 2.4 Position model
-Only two position states exist:
-- `FLAT_CASH`
-- `LONG_ETH`
+## 2. Executive summary
 
-No:
-- shorting
-- leverage
-- LP positions
-- options
-- multi-asset portfolio logic
-- rebalancing across many tokens
+The project is a **Python framework for TEE-hosted automated ETH/USDC trading strategies**. It combines:
 
-### 2.5 Strategy model
-The POC ships with **one canonical strategy**:
-- **intraday breakout on ETH/USD from Flare FTSO**
+- **Flare FCC** as the secure runtime and control/verifiability layer [R6]
+- **Flare FTSOv2** as the native decentralized price feed for signal generation [R7]
+- **Uniswap Trading API** as the trade routing and transaction-building layer, using a required Uniswap API key [R1][R3]
+- **Ethereum Sepolia** as the execution network for real testnet swaps [R4]
+- **Flare Coston2** as the Flare-side test environment for FCC and optional verification/reporting [R6][R9][R12]
 
-Two parameter profiles are supported:
+The resulting product is not just a one-off bot. It is intended to be a **reusable framework** that another developer can clone, configure with a wallet and API key, and use to run an ETH/USDC strategy in the same architecture.
 
-#### Realistic profile
-A cleaner, less noisy breakout suitable for “this is a real strategy skeleton”.
+---
 
-#### Demo-aggressive profile
-A tighter breakout window and lower threshold intended to increase the chance of trades over a short demo window on testnet.
+## 3. Problem statement
 
-**Important:** demo-aggressive mode exists to improve the probability of generating real transactions during the hackathon. It is not presented as a backtested or production-grade strategy.
+Most automated strategy prototypes in crypto fall into one of two weak patterns:
 
-### 2.6 Execution model
-The worker loop:
-- wakes autonomously inside the FCC runtime
-- reads Flare data
-- evaluates the strategy
-- executes through the Uniswap Trading API when conditions are met
+1. A normal offchain bot with hot keys on an ordinary server.
+2. A fully onchain design that is hard to evolve and poorly suited to richer strategy logic.
 
-Control handlers are used only for:
-- status
+This project addresses the gap between those extremes.
+
+It aims to provide:
+
+- a **secure runtime** for offchain strategy logic through Flare FCC [R6]
+- a **native decentralized price source** through FTSOv2 [R7]
+- a **practical execution venue** through the Uniswap Trading API [R3][R5]
+- a **testnet-first reusable developer workflow** aligned with the current ETHGlobal Cannes partner bounties [R1][R2]
+
+---
+
+## 4. Product vision
+
+### 4.1 One-line vision
+
+A Python framework for deploying secure, attestable ETH/USDC trading strategies on Flare with Uniswap execution.
+
+### 4.2 What the framework does
+
+The framework hosts strategy logic inside a Flare FCC extension, continuously evaluates Flare-native ETH price data, and submits real **ETH/USDC** swaps using Uniswap’s Trading API when the strategy emits an execution signal. [R3][R6][R7]
+
+### 4.3 Why it is more than a demo bot
+
+The value is in the combination of:
+
+- **protected execution context** in a TEE-backed runtime [R6][R10]
+- **known code identity** via FCC code versions tied to reproducible Docker image hashes [R6]
+- **portable strategy scaffolding** for other developers
+- **real API-key-backed Uniswap integration**, which is explicitly required by the Uniswap bounty [R1]
+
+---
+
+## 5. Target users
+
+### 5.1 Primary user
+
+A technically capable developer or trader who wants to run an automated **ETH/USDC directional strategy** without building:
+
+- market data ingestion
+- secure runtime plumbing
+- Uniswap API integration
+- runtime controls
+- persistence and recovery behavior
+
+from scratch.
+
+### 5.2 Secondary user
+
+A hackathon judge, mentor, or future contributor evaluating whether the framework is:
+
+- technically coherent
+- meaningfully aligned with Flare and Uniswap
+- reusable beyond the original team
+
+---
+
+## 6. Design goals
+
+### 6.1 Goals
+
+1. **Run autonomous strategy logic inside the FCC runtime** rather than in an external hot-path bot.
+2. **Use Uniswap Trading API as a core execution dependency**, satisfying the bounty’s requirement for a valid API key and core API usage. [R1][R3]
+3. **Use Flare infrastructure substantively**, especially FCC and FTSOv2, with optional FDC verification. [R2][R6][R7][R8]
+4. **Be testnet-first**, with real onchain execution on Ethereum Sepolia and Flare-side operation on Coston2. [R1][R4][R9][R12]
+5. **Be reusable as a framework**, not just a single hardcoded script.
+6. **Be simple enough to ship during a hackathon**.
+
+### 6.2 Non-goals
+
+This POC is **not** intended to be:
+
+- a production HFT system
+- a multi-asset portfolio engine
+- a vault protocol with public deposits
+- a solver network
+- a trustless fully onchain trading system
+- a full strategy marketplace in v1
+
+---
+
+## 7. Scope of the POC
+
+### 7.1 Included
+
+- **ETH/USDC directional** strategy logic
+- autonomous runtime inside FCC
+- Flare FTSOv2 price-driven signals [R7]
+- Uniswap Trading API quote + swap flow [R3][R5]
+- real execution on Ethereum Sepolia [R4]
+- Python 3.10-compatible developer framework
+- control and observability surface for the runtime
+
+### 7.2 Excluded from v1
+
+- UniswapX-first execution path on testnet
+- public vault deposits
+- Smart Accounts as a core requirement
+- sophisticated portfolio/risk analytics
+- multi-user hosted SaaS operations
+
+The Uniswap docs currently support Ethereum Sepolia for swapping, while UniswapX support remains restricted to mainnet/Base/Arbitrum combinations, making classic swap flow the safer testnet-first path. [R4]
+
+---
+
+## 8. Bounty alignment
+
+### 8.1 Uniswap alignment
+
+The Uniswap Cannes 2026 bounty requires projects to integrate the **Uniswap API with a valid API key** for core functionality, and explicitly lists trading applications, agent-based systems, and automated strategies as acceptable categories. It also accepts real onchain execution on **testnet and/or mainnet**, and does not require a UI. [R1]
+
+This design aligns by making the Trading API part of the hot path for:
+
+- route generation
+- transaction building
+- live swap execution [R3][R5]
+
+### 8.2 Flare alignment
+
+The Flare Cannes 2026 bounty centers on **TEE Extensions and/or Smart Accounts**, with emphasis on attested offchain logic, secure execution, and signed results. [R2]
+
+This design aligns by making the framework’s primary runtime a **Flare Compute Extension** and by using Flare-native data as a core signal source. FCC is explicitly designed for secure offchain computation, cross-chain signing, and custom compute extensions that run arbitrary computations in TEE machines. [R6]
+
+### 8.3 Why this is a valid dual-bounty story
+
+The system is intentionally split into two complementary layers:
+
+- **Flare**: secure runtime, strategy hosting, Flare-native data, optional verification [R6][R7][R8]
+- **Uniswap**: liquidity access and transaction-building API for execution [R1][R3][R5]
+
+---
+
+## 9. System context and top-level architecture
+
+### 9.1 Context
+
+At a high level, the system has four planes:
+
+1. **Secure runtime plane** — the FCC-hosted application.
+2. **Execution plane** — Ethereum Sepolia wallet + Uniswap API execution.
+3. **Flare data/control plane** — FTSOv2 and optional Flare-side control/verification.
+4. **Developer plane** — CLI, configuration, setup, logs, packaging.
+
+### 9.2 Architecture diagram
+
+```mermaid
+flowchart LR
+    A[Developer / Operator] --> B[Framework CLI & Config]
+    B --> C[FCC Extension Runtime\nPython worker + control server]
+    C --> D[Flare FTSOv2]
+    C --> E[Uniswap Trading API]
+    C --> F[Execution Wallet on Ethereum Sepolia]
+    C --> G[Optional Flare Coston2 control/provenance]
+    G --> H[Optional FDC verification]
+```
+
+### 9.3 Core idea
+
+The **application lives inside the FCC runtime**. Flare is not just a wake-up mechanism; it is the environment in which the strategy is hosted and the place from which native market data is consumed. Uniswap is the execution venue, not the host runtime. [R3][R6][R7]
+
+---
+
+## 10. Major components
+
+### 10.1 FCC extension runtime
+
+This is the main application container.
+
+It is responsible for:
+
+- running the autonomous strategy loop
+- maintaining runtime state
+- exposing control/status handlers
+- coordinating signing and execution steps
+
+FCC organizes applications as **Flare Compute Extensions (FCEs)**. Each extension is defined by supported code versions, where each code version is a reproducible Docker image hash, plus registered TEE machines running that code version. [R6]
+
+### 10.2 TEE machine and proxy
+
+FCC deployments have two main runtime components:
+
+- a **TEE machine** inside a confidential VM, not publicly accessible [R6]
+- a **TEE proxy**, the public-facing ingress component, which manages action queues and serves as the outside interface [R6][R10][R11]
+
+Flare’s tee-node repo describes the TEE node as a secure server running inside a TEE and designed to run behind a proxy. [R10]
+
+### 10.3 Autonomous strategy worker
+
+The POC assumes the extension container runs a **long-lived autonomous worker** alongside the normal FCC extension server.
+
+This assumption is based on direct guidance from the Flare team and is treated as an explicit design assumption because the public FCC overview is primarily instruction-driven. Publicly, FCC is documented around smart-contract-issued instructions relayed to TEE machines, but the hackathon starter shows the extension as a normal long-lived process, and the project will use that runtime shape for the autonomous loop. [R6][R12]
+
+### 10.4 Market data layer
+
+The market data source is **FTSOv2**.
+
+FTSOv2 is an enshrined oracle on Flare that provides decentralized data feeds, with block-latency updates at roughly **1.8 seconds**, around **100 independent data providers** per feed, and access to historical data. [R7]
+
+This makes FTSOv2 a better design fit than a random centralized market-data API for the POC’s signal layer.
+
+### 10.5 Strategy engine
+
+The strategy layer consumes ETH price snapshots, maintains rolling strategy state, and decides whether the system should:
+
+- stay in **FLAT_USDC**
+- enter **LONG_ETH** from USDC
+- exit **LONG_ETH** back to USDC
+
+For the POC, strategy scope is intentionally narrow: **one ETH/USDC intraday breakout strategy** with realistic and demo-aggressive parameter presets.
+
+### 10.6 Execution engine
+
+The execution layer uses the **Uniswap Trading API**. Uniswap describes it as a quote-generation and transaction-building service; the API handles route optimization, gas estimation, and transaction encoding, while the application handles signing, broadcasting, nonce management, and error handling. All requests require a valid Uniswap API key. [R3][R5]
+
+This component is responsible for:
+
+- checking approvals when needed
+- requesting quotes
+- building swap transactions
+- broadcasting transactions via RPC
+- reconciling receipts
+
+### 10.7 Execution wallet
+
+A funded wallet on **Ethereum Sepolia** holds **ETH and USDC** and signs transactions. Ethereum Sepolia is listed by Uniswap as a supported testnet for swapping, and native tokens can be addressed using the zero address. [R4]
+
+### 10.8 Optional verification layer
+
+Flare’s **FDC** and `IEVMTransaction` interface provide a path for optional cross-chain verification of Sepolia transactions from Flare-side contracts. `IEVMTransaction` supports `testETH` (Ethereum Sepolia) and `testFLR` (Coston2) on testnet. [R8][R9]
+
+This is not required for the MVP hot path, but it strengthens the Flare-side story.
+
+### 10.9 Developer toolkit
+
+The project is delivered as a developer framework, not a single script.
+
+That means the developer surface includes:
+
+- package installation
+- configuration
+- a CLI or scripted entrypoints
+- example strategy presets
+- runbook and setup docs
+
+---
+
+## 11. High-level operating model
+
+### 11.1 Runtime behavior
+
+At runtime, the system behaves as follows:
+
+1. Start the FCC extension runtime.
+2. Start the autonomous worker inside the same runtime.
+3. Poll or subscribe to fresh Flare-side market state.
+4. Evaluate strategy state.
+5. When a signal exists, request a Uniswap quote and transaction build.
+6. Sign and broadcast on Ethereum Sepolia.
+7. Observe receipts and update canonical state only after confirmation.
+8. Continue the loop.
+
+### 11.2 Control model
+
+The hot path is autonomous.
+
+Control handlers exist for:
+
+- health/status
 - pause/resume
-- config update
+- config updates
 - emergency controls
-- optional key import / maintenance
+- diagnostics
 
-### 2.7 Hot-path policy
-- do **not** update canonical position state on tx broadcast
-- update canonical position state only after **confirmed receipt**
-- persist enough state to survive restart without duplicate trade emission
+They are not intended to drive every trade cycle.
 
----
+### 11.3 Data-driven cadence
 
-## 3. What this POC is and is not
-
-### It is
-- a reusable **framework**
-- a secure-runtime **autonomous trading skeleton**
-- an ETH-centric **strategy runtime**
-- a Flare + Uniswap **reference architecture**
-- a testnet-usable foundation other developers can clone and extend
-
-### It is not
-- a production trading system
-- a high-frequency system
-- a portfolio optimizer
-- a profit-maximizing quant product
-- a no-trust, no-centralization architecture
+The preferred cadence source is **fresh FTSOv2 feed progression**, not a blind constant timer, because FTSOv2 updates with each new Flare block. [R7]
 
 ---
 
-## 4. Architectural principles
+## 12. Why use a TEE here?
 
-1. **The app lives inside the FCC runtime.**
-   The autonomous trading loop is part of the TEE-hosted application.
+The value of FCC is not that it magically makes the strategy profitable. The value is that it improves the **trust model** of the runtime.
 
-2. **No duplicated hot-path orchestration outside the runtime.**
-   External tooling may configure or observe, but not drive each trade cycle.
+### 12.1 Key isolation story
 
-3. **ETH is the only risk asset in the MVP.**
-   This cuts complexity while still demonstrating real directional strategy logic.
+A normal bot often runs with a hot key on an ordinary server. FCC’s design gives a stronger story for sensitive execution contexts because TEE machines provide hardware-isolated execution and secure private-key handling. [R6]
 
-4. **Quote/cash asset is implementation-configurable.**
-   The framework remains realistic and reusable because testnet liquidity can vary.
+### 12.2 Code identity story
 
-5. **State machine before side effects.**
-   No mutation of canonical position until approval / swap lifecycle reaches confirmed success.
+FCC binds extensions to **supported code versions**, which are reproducible Docker image hashes. Registered TEE machines prove they run those code versions through attestation. [R6]
 
-6. **Feed freshness, not just wall-clock sleep, drives evaluation.**
-   The worker should react to new FTSO data rather than evaluating blindly on fixed time only.
+That supports a stronger claim than “trust this VPS.”
 
-7. **Handlers enqueue commands; worker owns trading state.**
-   This simplifies concurrency and testing.
+### 12.3 Attestable execution story
 
-8. **Everything important is testable in isolation first.**
-   Live testnet work comes only after deterministic modules are green.
+FCC is designed so data and computation results signed by a registered TEE identity can be trusted and verified onchain. [R6]
 
----
+### 12.4 Honest limitation
 
-## 5. High-level system architecture
+This does **not** make the whole system trustless.
 
-## 5.1 Core planes
+The system still depends on:
 
-### A. Secure runtime plane (inside FCC extension)
-Contains:
-- strategy engine
-- market history / indicators
-- risk policy
-- execution orchestrator
-- nonce / signing management
-- runtime worker
-- status/control endpoints
-- persistence
+- Uniswap’s hosted Trading API for quote/transaction-building [R3]
+- Sepolia RPC infrastructure [R5]
+- Flare FCC runtime availability and setup [R6][R12]
+- operator deployment choices
 
-### B. Execution plane (Ethereum Sepolia)
-Contains:
-- funded execution wallet
-- approval transactions (when needed)
-- swap transactions via Uniswap API-generated transaction data
-- receipt reconciliation
+So the right claim is:
 
-### C. Flare plane (Coston2)
-Contains:
-- FTSO signal source
-- optional control/provenance contract
-- optional FDC verification/reporting
-
-### D. Developer plane
-Contains:
-- CLI
-- config
-- runbook
-- integration scripts
-- tests
-- logs / diagnostics
+> TEE-secured and attestable execution, not fully decentralized trading.
 
 ---
 
-## 6. Concrete architecture components
+## 13. Trust model and boundaries
 
-## 6.1 Core domain models
+### 13.1 What is trusted less than a normal bot
 
-**Path**
-- `framework/core/models.py`
-- `framework/core/enums.py`
-- `framework/core/errors.py`
+The design reduces trust in the **server operator’s ordinary environment** by placing sensitive logic in the FCC runtime. [R6]
 
-**Responsibilities**
-Define all shared payloads and state transitions.
+### 13.2 What is still trusted
 
-**Required models**
-- `MarketSnapshot`
-- `PriceTick`
-- `StrategyConfig`
-- `StrategyState`
-- `IndicatorState`
-- `StrategyOutcome`
-- `PositionState`
-- `ExecutionIntent`
-- `ApprovalRequirement`
-- `QuotePlan`
-- `SwapPlan`
-- `TxLifecycleState`
-- `TxRecord`
-- `RuntimeCommand`
-- `RuntimeSnapshot`
-- `HealthStatus`
+The design still trusts, to varying degrees:
 
-**Key design rule**
-Canonical types are serializable and versioned.
+- Uniswap API availability and correct quote/transaction construction [R3][R5]
+- execution-chain liveness and RPC correctness [R5]
+- Flare FCC environment and its current maturity [R6][R12]
+- the developer’s own framework code
 
-**Tests**
-- schema validation
-- serialization round-trip
-- invalid enum/state rejection
-- backward compatibility for persisted snapshots
+### 13.3 Security boundary summary
+
+- **Inside secure runtime**: strategy logic, runtime controls, sensitive execution context
+- **Outside secure runtime**: Uniswap API, Sepolia chain, public RPC, developer workstation, optional offchain ops
 
 ---
 
-## 6.2 Market history and indicator state
+## 14. Technology stack
 
-**Path**
-- `framework/market/history.py`
-- `framework/market/buffer.py`
-- `framework/signals/indicators.py`
+### 14.1 Language and runtime
 
-**Responsibilities**
-- maintain rolling price windows
-- maintain indicator state
-- support warmup after restart
-- avoid recomputing entire history each tick
+- Python 3.10 compatibility baseline (project decision)
+- Docker-based FCC extension packaging [R6][R12]
 
-**Data stored**
-- last N normalized ETH/USD observations
-- last processed FTSO block / timestamp
-- rolling high / low
-- rolling mean / volatility if needed
+### 14.2 Flare stack
 
-**Tests**
-- warmup correctness
-- ring buffer boundaries
-- restart + restored history consistency
-- off-by-one breakout window tests
+- FCC / FCE runtime [R6]
+- FTSOv2 market data [R7]
+- optional FDC / `IEVMTransaction` verification [R8][R9]
+- Coston2 testnet for Flare-side deployment/testing [R9][R12]
 
----
+### 14.3 Uniswap stack
 
-## 6.3 Strategy abstraction
+- Uniswap Trading API [R3]
+- valid Uniswap Developer Platform API key [R1][R3]
+- swap flow through `/check_approval`, `/quote`, and `/swap` as needed [R5]
 
-**Path**
-- `framework/strategy/base.py`
-- `framework/strategy/registry.py`
-- `framework/strategy/context.py`
-- `strategies/breakout.py`
+### 14.4 Execution stack
 
-**Responsibilities**
-Define how strategy logic is written and evaluated.
+- Ethereum Sepolia wallet [R4]
+- Sepolia RPC provider [R5]
+- transaction signing and broadcasting in the application [R5]
 
-**Required interface**
-```python
-class Strategy(Protocol):
-    def initialize(self, config: StrategyConfig) -> StrategyState: ...
-    def evaluate(
-        self,
-        snapshot: MarketSnapshot,
-        history: "MarketHistory",
-        state: StrategyState,
-        position: PositionState,
-    ) -> StrategyOutcome: ...
-```
+### 14.5 Developer stack
 
-**StrategyOutcome**
-Must contain:
-- signal (`BUY_ETH`, `SELL_ETH`, `NO_ACTION`)
-- desired target position
-- updated strategy state
-- human-readable reason
-- optional metrics (breakout level, lookback high/low, etc.)
-
-**POC strategy**
-`BreakoutStrategy`
-- enter `LONG_ETH` when price breaks above rolling breakout level
-- exit to `FLAT_CASH` when price breaks below rolling exit level or fails a protective rule
-- include cooldown
-
-**Profiles**
-- `realistic_breakout`
-- `demo_breakout`
-
-**Tests**
-- deterministic replay tests
-- no duplicate transition on same tick
-- cooldown enforcement
-- profile-specific expected behavior
+- local Docker
+- FCC starter/scaffold workflow on Coston2 [R12]
+- CLI tooling and reproducible setup scripts
 
 ---
 
-## 6.4 Risk and execution policy
+## 15. Deployment model
 
-**Path**
-- `framework/risk/policy.py`
-- `framework/risk/checks.py`
+### 15.1 Design-level deployment shape
 
-**Responsibilities**
-Prevent noisy or unsafe execution.
+At design level, deployment means:
 
-**Required policies**
-- minimum notional
-- maximum notional
-- cooldown after confirmed trade
-- maximum quote age
-- maximum pending transaction count
-- stale feed guard
-- pause / kill switch
-- duplicate trade suppression
-- balance sanity checks
+- packaging the extension as a Docker image
+- associating the extension with a reproducible code version hash [R6]
+- running the runtime behind the Flare proxy model [R6][R10]
+- connecting it to Uniswap and Sepolia
 
-**Tests**
-- stale feed rejection
-- cooldown rejection
-- kill-switch hard stop
-- insufficient balance rejection
-- duplicate pending-intent rejection
+### 15.2 FCC-specific deployment facts that matter to design
+
+FCC defines supported code versions as **hashes of Docker images running in the confidential VM**. TEE machines register against supported code versions with onchain attestation. [R6]
+
+The current Flare hackathon starter for FCC is the `fce-sign` example, which supports Python, local Docker execution, tunnel exposure, extension registration, and TEE registration/testing on **Coston2**. [R12]
+
+At the hackathon-workflow level, the practical shape is **local Docker + tunnel + Coston2 registration/testing**, not a production confidential-VM rollout.
+
+### 15.3 Current maturity caveat
+
+Flare’s FCC overview still says the product is in final stages of development and **not yet publicly available**, even though the testnet starter flow and repos are already public. [R6][R12]
+
+That means this project should be described as a **testnet hackathon deployment**, not as a production launch.
 
 ---
 
-## 6.5 Flare data adapter
+## 16. Key design decisions
 
-**Path**
-- `framework/flare/rpc.py`
-- `framework/flare/ftso.py`
-- `framework/flare/feed_ids.py`
+### 16.1 Why Ethereum Sepolia
 
-**Responsibilities**
-- read FTSO ETH/USD data from Coston2
-- normalize decimals
-- expose feed freshness and block progression
+Ethereum Sepolia is supported by Uniswap for swapping, and Flare’s `IEVMTransaction` attestation supports `testETH`, making it the cleanest testnet pairing with Coston2. [R4][R9]
 
-**Interface**
-```python
-class MarketDataProvider(Protocol):
-    def latest_snapshot(self) -> MarketSnapshot: ...
-```
+### 16.2 Why classic swap flow, not UniswapX-first
 
-**Design rule**
-The worker evaluates primarily on:
-- new FTSO timestamp
-- or new block-derived freshness marker
+UniswapX support is more restricted by chain and quote-size rules, while normal swap flow works cleanly on Sepolia. [R4]
 
-Not on blind fixed-interval polling alone.
+### 16.3 Why ETH/USDC scope
 
-**Tests**
-- feed ID derivation
-- decimal normalization
-- stale data detection
-- retry/backoff
-- repeated same snapshot suppression
+ETH/USDC directional exposure is enough to demonstrate:
+
+- real signal logic
+- real Uniswap execution
+- real autonomous operation
+- reusability as a framework
+
+without adding the complexity of a full portfolio system.
+
+### 16.4 Why no public vault in v1
+
+A vault adds user accounting, smart-contract security, and product complexity that is unnecessary for the first proof of execution.
 
 ---
 
-## 6.6 Wallet and key management
+## 17. Out-of-scope alternatives considered
 
-**Path**
-- `framework/wallet/key_provider.py`
-- `framework/wallet/sepolia_signer.py`
-- `framework/wallet/nonces.py`
+### 17.1 Pure Uniswap-only bot
 
-**Responsibilities**
-- load signing key
-- derive public address
-- sign approval/swap transactions
-- manage pending nonce tracking
+Simpler, but weaker Flare story and weaker secure-runtime narrative.
 
-**Supported key providers**
-- `EnvKeyProvider` for local development
-- `FCCEncryptedKeyProvider` for FCC hackathon path
+### 17.2 Fully onchain strategy execution
 
-**Design rule**
-Do not let two concurrent execution paths consume the same nonce lane.
+Cleaner from a DeFi purity perspective, but much worse fit for richer strategy logic and not aligned with the intended use of FCC. [R6]
 
-**Tests**
-- address derivation
-- signing vectors
-- nonce persistence
-- concurrent nonce access lock tests
+### 17.3 Smart Accounts as a core requirement
+
+Interesting, but not necessary for the first POC. The Flare bounty allows TEE Extensions and/or Smart Accounts; this POC chooses TEE Extensions as the primary surface. [R2]
 
 ---
 
-## 6.7 Uniswap API adapter
+## 18. Main risks and assumptions
 
-**Path**
-- `framework/uniswap/client.py`
-- `framework/uniswap/models.py`
-- `framework/uniswap/translator.py`
+### 18.1 Assumptions
 
-**Responsibilities**
-- call `/check_approval`
-- call `/quote`
-- call `/swap`
-- convert responses into internal plans
+1. The FCC extension container can safely host a long-lived autonomous worker thread/process for the POC.
+2. The hackathon deployment path on Coston2 is sufficient for a working demo. [R12]
+3. Suitable Sepolia **ETH/USDC** liquidity exists for the chosen trade size; quotes will be checked dynamically. Uniswap explicitly recommends requesting a quote first because liquidity is not guaranteed for any arbitrary pair/size. [R4]
 
-**Non-goals for MVP**
-- no `/order`
-- no UniswapX as the primary path
-- no cross-chain bridging
+### 18.2 Risks
 
-**Key design rule**
-The adapter should never directly mutate trading state.
-It only returns typed plans/results.
-
-**Tests**
-- auth header inclusion
-- request-shape validation
-- response parsing
-- retryable vs terminal error classification
-- unsupported route handling
+1. FCC environment setup is still relatively early and may be operationally rough. [R6][R12]
+2. Testnet **ETH/USDC** liquidity may constrain trade size and cadence. [R4]
+3. The design is hybrid, not fully decentralized, which requires honest framing.
+4. Demo-aggressive strategy settings may create trades that are more illustrative than financially meaningful.
 
 ---
 
-## 6.8 Approval module
+## 19. Success criteria for Doc 1
 
-**Path**
-- `framework/execution/approval.py`
+This design document is complete when the team agrees on:
 
-**Why it exists**
-The POC is ETH-centric, but it is not approval-free:
-- moving from `LONG_ETH` to `FLAT_CASH` may use native ETH as input and avoid ERC-20 approval
-- moving from `FLAT_CASH` back to `LONG_ETH` requires approval for the quote/cash ERC-20 input
-
-**Responsibilities**
-- determine if approval is required
-- submit approval tx if required
-- track approval status as part of execution lifecycle
-- avoid redundant approvals
-
-**State**
-- `NOT_REQUIRED`
-- `REQUIRED`
-- `SUBMITTED`
-- `CONFIRMED`
-- `FAILED`
-
-**Tests**
-- no-approval path for native ETH sell leg
-- approval-required path for cash-to-ETH leg
-- duplicate approval suppression
-- approval receipt reconciliation
+- the product category: **framework**, not just bot
+- the scope: **ETH/USDC autonomous strategy POC**
+- the architecture: **FCC runtime + FTSOv2 + Uniswap Trading API + Sepolia**
+- the deployment shape: **testnet-first hackathon deployment**
+- the trust model and honest limitations
+- the boundary between Doc 1 and Doc 2
 
 ---
 
-## 6.9 Execution planner, executor, and reconciler
+## 20. What moves to Doc 2
 
-**Path**
-- `framework/execution/planner.py`
-- `framework/execution/executor.py`
-- `framework/execution/broadcaster.py`
-- `framework/execution/reconciler.py`
-- `framework/execution/receipts.py`
+The following are intentionally deferred to the **System Implementation Specification**:
 
-**Responsibilities**
-Turn a strategy outcome into real chain activity.
-
-**Lifecycle**
-1. strategy emits `StrategyOutcome`
-2. planner creates `ExecutionIntent`
-3. approval module determines whether approval is needed
-4. if needed, submit/confirm approval
-5. request quote
-6. validate quote with risk policy
-7. request swap transaction data
-8. sign transaction
-9. broadcast transaction
-10. poll receipt / reconcile status
-11. update canonical position only on confirmed success
-
-**Required tx lifecycle states**
-- `IDLE`
-- `INTENT_READY`
-- `APPROVAL_REQUIRED`
-- `APPROVAL_SUBMITTED`
-- `APPROVAL_CONFIRMED`
-- `QUOTE_OBTAINED`
-- `SWAP_SUBMITTED`
-- `SWAP_PENDING`
-- `CONFIRMED`
-- `FAILED`
-- `UNKNOWN`
-
-**Design rule**
-`PositionState` changes only on `CONFIRMED`.
-
-**Tests**
-- happy path without approval
-- happy path with approval
-- quote expired path
-- broadcast failure path
-- pending receipt timeout path
-- recovery from `UNKNOWN` state
-- no double-position update
+- phased roadmap
+- module decomposition
+- runtime command model
+- persistence model
+- state machines
+- test plan
+- Sepolia/Coston2 integration checklist
+- milestone acceptance criteria
 
 ---
 
-## 6.10 Runtime state store and persistence
-
-**Path**
-- `framework/runtime/state.py`
-- `framework/runtime/store.py`
-- `framework/runtime/snapshot.py`
-
-**Responsibilities**
-Persist everything necessary for safe restart.
-
-**Storage choice**
-- primary: SQLite
-- optional export: JSON snapshot for debugging
-
-**Must persist**
-- active config
-- strategy state
-- market history summary / warmup state
-- current canonical position
-- last processed FTSO timestamp/block
-- pending tx records
-- last confirmed tx hash
-- pause state
-- last heartbeat
-- health state
-- current profile (`realistic_breakout` vs `demo_breakout`)
-
-**Operational requirement**
-The FCC deployment must mount a persistent volume or otherwise preserve the SQLite store across restarts.
-
-**Tests**
-- restart persistence
-- corruption recovery
-- migration/version tests
-- pending tx recovery tests
-
----
-
-## 6.11 Runtime worker and command queue
-
-**Path**
-- `framework/runtime/worker.py`
-- `framework/runtime/commands.py`
-- `framework/runtime/clock.py`
-
-**Responsibilities**
-- autonomous long-lived loop
-- command intake
-- heartbeat
-- feed polling
-- strategy evaluation
-- execution dispatch
-
-**Concurrency model**
-- one background worker thread
-- one command queue
-- handlers enqueue commands
-- worker is the single writer of canonical trading state
-- status endpoint reads a read-safe snapshot
-
-**Commands**
-- `pause`
-- `resume`
-- `update_config`
-- `switch_profile`
-- `close_position`
-- `reload_quote_asset`
-- `status_refresh`
-
-**Worker cadence**
-- small sleep interval for liveness
-- evaluate only on fresh FTSO data or explicit command
-- execution critical section guarded by lock
-
-**Tests**
-- start/stop lifecycle
-- single-worker guard
-- command queue ordering
-- pause/resume
-- heartbeat update
-- exception isolation
-- no deadlock under concurrent handler calls
-
----
-
-## 6.12 FCC control surface
-
-**Path**
-- `extension/main.py`
-- `app/handlers.py`
-- `framework/fcc/control.py`
-
-**Responsibilities**
-- bootstrap runtime
-- start background worker
-- expose status/control handlers
-- keep FCC server responsive
-
-**Handlers**
-- `get_status`
-- `pause`
-- `resume`
-- `update_config`
-- `switch_profile`
-- `close_position`
-- `import_key` (if used)
-
-**Design rule**
-Handlers do not directly run trading logic and do not directly mutate canonical trading state outside the command path.
-
-**Tests**
-- handler registration
-- response shape
-- command enqueue correctness
-- status reflects live runtime snapshot
-
----
-
-## 6.13 Flare control / provenance contract
-
-**Path**
-- `contracts/StrategyControl.sol`
-
-**Purpose**
-Recommended for stronger Flare alignment, but not part of the per-tick hot path.
-
-**Stores**
-- deployment metadata
-- strategy identifier
-- runtime status checkpoint
-- last confirmed trade tx hash
-- optional verification result
-- operator / owner permissions
-
-**Tests**
-- access control
-- event emission
-- status write correctness
-
----
-
-## 6.14 Optional verification module
-
-**Path**
-- `framework/flare/fdc.py`
-
-**Responsibilities**
-- build attestation request payloads
-- submit/report verification for Sepolia tx
-- write verification result into runtime state and/or contract
-
-**MVP stance**
-Optional but desirable.
-Do not block trading MVP on FDC completion.
-
-**Tests**
-- payload construction
-- chain/source ID mapping
-- mocked response parsing
-- live verification smoke test if feasible
-
----
-
-## 6.15 CLI and developer tooling
-
-**Path**
-- `framework/cli.py`
-- `framework/config.py`
-- `framework/templates/`
-
-**Commands**
-- `init`
-- `validate-config`
-- `doctor`
-- `run-local`
-- `run-fcc`
-- `status`
-- `pause`
-- `resume`
-- `switch-profile`
-- `preflight-pair`
-- `report-last-trade`
-
-**Critical helper**
-`preflight-pair`
-- checks configured quote-asset allowlist
-- requests live quotes on Sepolia
-- selects the first routeable quote asset
-- writes the chosen asset into config
-
-**Tests**
-- config parsing
-- missing secret diagnostics
-- CLI smoke tests
-- preflight selection logic with mocks
-
----
-
-## 7. POC-specific simplifications
-
-## 7.1 ETH-centric trading definition
-The strategy only makes directional decisions about ETH.
-Operationally, the framework rotates between:
-- ETH exposure
-- a single quote/cash token
-
-This keeps the demo meaningful while sharply reducing scope.
-
-## 7.2 Demo strategy profile
-To maximize the probability of visible autonomous trades during the hackathon:
-- use short breakout windows
-- use small thresholds
-- use short cooldowns
-- use tiny testnet notionals
-
-This should be clearly labeled as:
-- **demo profile**
-- **not backtested**
-- **not a profitability claim**
-
-## 7.3 Cash asset preflight
-Do not hardcode a Sepolia quote asset too early.
-Instead:
-- maintain a small allowlist
-- preflight live quotes
-- lock in the first routeable asset for the demo environment
-
----
-
-## 8. Revised repository structure
-
-```text
-repo/
-├── app/
-│   ├── handlers.py
-│   ├── config.py
-│   ├── abi.py
-│   └── crypto.py
-├── extension/
-│   └── main.py
-├── framework/
-│   ├── cli.py
-│   ├── config.py
-│   ├── core/
-│   ├── market/
-│   ├── strategy/
-│   ├── signals/
-│   ├── risk/
-│   ├── flare/
-│   ├── wallet/
-│   ├── uniswap/
-│   ├── execution/
-│   ├── runtime/
-│   └── fcc/
-├── strategies/
-│   └── breakout.py
-├── contracts/
-│   └── StrategyControl.sol
-├── tests/
-│   ├── unit/
-│   ├── integration/
-│   ├── live/
-│   ├── e2e/
-│   └── fixtures/
-├── scripts/
-│   ├── preflight_pair.py
-│   ├── deploy_coston2.sh
-│   ├── run_sepolia_trade.py
-│   └── verify_trade_on_flare.py
-├── docs/
-│   ├── architecture.md
-│   ├── operations.md
-│   ├── adoption.md
-│   └── runbook.md
-├── .env.example
-├── pyproject.toml
-├── Makefile
-└── README.md
-```
-
----
-
-## 9. Detailed testing plan
-
-## 9.1 Test layers
-
-### Layer A — Pure unit tests
-No RPC, no HTTP, no chains.
-
-Targets:
-- core models
-- history
-- indicators
-- breakout strategy
-- risk rules
-- tx lifecycle transitions
-
-### Layer B — Adapter unit tests with mocks
-Mock HTTP and RPC.
-
-Targets:
-- Uniswap adapter
-- Flare adapter
-- wallet signer
-- state store
-- command queue
-- FCC handlers
-
-### Layer C — Local integration tests
-Real composition with local doubles.
-
-Targets:
-- worker + mocked feed + mocked Uniswap
-- restart and persistence
-- command handling
-- approval + swap lifecycle
-- reconciler behavior
-
-### Layer D — Live testnet integration
-Real Sepolia + Coston2.
-
-Targets:
-- FTSO read from Coston2
-- Uniswap quote on Sepolia
-- approval flow if needed
-- live swap
-- FCC runtime liveness
-- optional FDC reporting
-
-### Layer E — Demo acceptance tests
-Scripted, repeatable demo run.
-
-Targets:
-- start FCC runtime
-- autonomous worker runs
-- at least one live trade produced
-- tx hash visible in status output
-- restart does not instantly duplicate trade
-
----
-
-## 9.2 Module-by-module testing
-
-| Module | Unit tests | Integration tests | Acceptance gate |
-|---|---|---|---|
-| Core models | validation, serialization, versioning | persisted snapshot compatibility | model schema stable |
-| Market history | ring buffer, warmup, replay | restart recovery | history survives restart |
-| Breakout strategy | signal correctness, cooldown, duplicate suppression | replay fixture runs | expected transitions match fixtures |
-| Risk policy | stale feed, min/max notional, kill switch | combined with executor | unsafe trade always rejected |
-| Flare adapter | feed parsing, freshness, scaling | live Coston2 ETH/USD read | normalized snapshot returned |
-| Wallet/signer | signing vectors, nonce persistence | live Sepolia send smoke | signed tx valid |
-| Uniswap adapter | auth, request shape, parsing | live quote on Sepolia | usable quote plan returned |
-| Approval module | required/not required branching | live approval path if quote asset is ERC-20 | approval state reconciles correctly |
-| Executor | plan → sign → broadcast logic | mocked + live path | correct success/failure classification |
-| Reconciler | pending/confirmed/failed/unknown transitions | live receipt polling | canonical position updates only on confirmed |
-| State store | persistence, migration, corruption recovery | restart with pending tx | restart safe |
-| Worker | cadence, queue handling, exception isolation | full local loop | no duplicate worker, no deadlock |
-| FCC control | command enqueue, status shape | live handler against running extension | controls remain responsive |
-| Flare contract | access control, status writes | Coston2 deployment | metadata/status can be written |
-| CLI | parsing, doctor, preflight pair selection | scripted runbook commands | new user can reach running state |
-
----
-
-## 9.3 Required end-to-end scenarios
-
-### E2E-1: deterministic local replay
-- replay fixed ETH price series
-- confirm breakout signals
-- confirm no network side effects
-
-### E2E-2: live Sepolia preflight
-- run `preflight-pair`
-- select quote asset from allowlist
-- store chosen asset in config
-
-### E2E-3: live Sepolia buy path
-- from `FLAT_CASH` to `LONG_ETH`
-- exercise approval path if quote asset is ERC-20
-- confirm receipt
-- confirm canonical position becomes `LONG_ETH`
-
-### E2E-4: live Sepolia sell path
-- from `LONG_ETH` to `FLAT_CASH`
-- confirm no unnecessary approval logic is triggered for native ETH input
-- confirm receipt
-- confirm canonical position becomes `FLAT_CASH`
-
-### E2E-5: FCC autonomous runtime
-- deploy/register FCC extension
-- start extension
-- confirm heartbeats advance without per-tick external triggers
-- status endpoint remains responsive
-
-### E2E-6: FCC + Flare data + live autonomous trade
-- worker reads live FTSO data
-- breakout threshold is met under chosen profile
-- worker submits live Sepolia trade
-- tx hash persists to state
-
-### E2E-7: restart resilience
-- stop extension while idle or with pending tx record
-- restart extension
-- confirm state restores cleanly
-- confirm no immediate duplicate trade
-
-### E2E-8: optional Flare reporting / FDC
-- report or verify the confirmed Sepolia trade
-- write proof/result to Coston2 contract or runtime state
-
----
-
-## 10. Phased mini development roadmap
-
-## Phase 0 — Toolchain and environment hardening
-**Goal**
-Create a reliable engineering baseline.
-
-**Deliverables**
-- Python 3.10-compatible project scaffold
-- CI on Python 3.10
-- additional CI job mirroring FCC container interpreter
-- linting, typing, test tooling
-- `.env.example`
-- README bootstrap
-
-**Milestone M0**
-Repo builds and tests cleanly locally and in CI.
-
----
-
-## Phase 1 — Deterministic strategy core
-**Goal**
-Finish the pure-Python domain before touching live chains.
-
-**Deliverables**
-- core models
-- market history
-- breakout strategy
-- strategy profiles
-- risk policy
-- deterministic fixtures
-
-**Milestone M1**
-Strategy produces stable, predictable outcomes on replayed ETH price sequences.
-
----
-
-## Phase 2 — Execution state machine and local integration
-**Goal**
-Make the execution engine correct before going live.
-
-**Deliverables**
-- wallet signer
-- approval module
-- execution planner
-- tx lifecycle/reconciler
-- persistence
-- mocked local integration tests
-
-**Milestone M2**
-The engine correctly handles:
-- no-trade
-- approval-required trade
-- swap-success
-- swap-failure
-- restart recovery
-
----
-
-## Phase 3 — Live Sepolia execution preflight
-**Goal**
-Prove real chain execution outside FCC first.
-
-**Deliverables**
-- Uniswap API adapter
-- `preflight-pair` tool
-- one-off local trade harness
-- live quote + trade smoke tests
-
-**Milestone M3**
-A tiny live Sepolia trade succeeds and a confirmed tx hash is persisted.
-
----
-
-## Phase 4 — Flare data and control surface
-**Goal**
-Wire in Flare-native data and optional onchain provenance.
-
-**Deliverables**
-- FTSO adapter
-- live Coston2 ETH/USD read
-- minimal `StrategyControl.sol`
-- Foundry tests
-- deploy script
-
-**Milestone M4**
-Framework can read live FTSO data and write status metadata to Coston2.
-
----
-
-## Phase 5 — FCC autonomous runtime
-**Goal**
-Move the app into the FCC runtime.
-
-**Deliverables**
-- worker bootstrap in `extension/main.py`
-- command queue
-- FCC handlers
-- SQLite-backed persistence in runtime
-- runtime snapshots
-
-**Milestone M5**
-A running FCC extension autonomously processes live feed updates and remains responsive to control commands.
-
----
-
-## Phase 6 — Full autonomous cross-chain path
-**Goal**
-Produce the actual bounty-worthy end-to-end behavior.
-
-**Deliverables**
-- FTSO-driven breakout worker
-- live Uniswap execution from inside FCC
-- state persistence and receipt reconciliation
-- runbook for autonomous trade demo
-
-**Milestone M6**
-At least one live Sepolia trade is executed autonomously from inside the FCC runtime and is visible through status tooling.
-
----
-
-## Phase 7 — Optional verification and framework polish
-**Goal**
-Increase robustness and make the repo adoptable.
-
-**Deliverables**
-- optional FDC/reporting path
-- better logs/metrics
-- `doctor`
-- adoption quickstart
-- strategy template
-- demo scripts
-
-**Milestone M7**
-Another developer can clone, configure, preflight, and run the framework with minimal code changes.
-
----
-
-## 11. Acceptance criteria for the POC
-
-The POC is considered done when all of the following are true:
-
-1. The app starts inside the FCC runtime and launches a background worker automatically.
-2. The worker uses live Flare ETH/USD data.
-3. The breakout strategy evaluates without an external orchestration bot.
-4. A quote asset is selected through a preflight routeability check.
-5. The worker can execute a real Sepolia trade through the Uniswap Trading API.
-6. Canonical position state updates only after confirmed receipt.
-7. Restarting the extension does not immediately cause duplicate execution.
-8. Status output exposes heartbeat, latest signal, last trade tx hash, and health.
-9. The repo is usable by another developer in a reasonable setup window.
-
----
-
-## 12. Immediate implementation priorities
-
-If engineering starts now, build in this exact order:
-
-1. `core`
-2. `market/history`
-3. `signals`
-4. `strategy/breakout`
-5. `risk`
-6. `runtime/store`
-7. `wallet`
-8. `execution/approval`
-9. `uniswap`
-10. `execution/reconciler`
-11. `flare/ftso`
-12. `runtime/worker`
-13. `fcc/control`
-14. `contracts`
-15. `flare/fdc` (optional)
-16. CLI and docs
-
----
-
-## 13. Open questions to validate with Flare team
-
-1. Best-practice way to persist SQLite state in the FCC deployment.
-2. Whether they prefer:
-   - fully autonomous background worker
-   - or autonomous worker plus periodic control/report callbacks.
-3. Whether direct proxy/API-key flows should be exposed in the demo at all.
-4. Whether stronger bounty alignment comes from:
-   - reporting status on Flare
-   - or verifying Sepolia trades back into Flare.
-5. Whether there are preferred examples for background-thread lifecycle management inside the extension runtime.
-
----
-
-## 14. Short product description
-
-A Python framework for autonomous ETH trading strategies running in Flare’s secure runtime and executing through Uniswap on Sepolia.
+## References
+
+**[R1]** ETHGlobal Cannes 2026 — Uniswap Foundation prize page: https://ethglobal.com/events/cannes2026/prizes/uniswap-foundation  
+**[R2]** ETHGlobal Cannes 2026 — Flare prize page: https://ethglobal.com/events/cannes2026/prizes/flare  
+**[R3]** Uniswap Trading API overview: https://docs.uniswap.org/api/trading/overview  
+**[R4]** Uniswap Supported Chains & Tokens: https://api-docs.uniswap.org/guides/supported_chains  
+**[R5]** Uniswap API Integration Guide: https://api-docs.uniswap.org/guides/integration_guide  
+**[R6]** Flare Confidential Compute overview: https://dev.flare.network/fcc/overview  
+**[R7]** Flare FTSOv2 overview: https://dev.flare.network/ftso/overview  
+**[R8]** Flare Data Connector overview: https://dev.flare.network/fdc/overview  
+**[R9]** Flare `IEVMTransaction` reference: https://dev.flare.network/fdc/reference/IEVMTransaction  
+**[R10]** Flare `tee-node` repository: https://github.com/flare-foundation/tee-node  
+**[R11]** Flare `tee-proxy` repository: https://github.com/flare-foundation/tee-proxy  
+**[R12]** Flare `fce-sign` hackathon starter: https://github.com/flare-foundation/fce-sign
