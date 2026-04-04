@@ -179,6 +179,15 @@ class V4PoolKey:
             "hooks": Web3.to_checksum_address(self.hooks),
         }
 
+    def to_contract_tuple(self) -> tuple[Any, ...]:
+        return (
+            Web3.to_checksum_address(self.currency0),
+            Web3.to_checksum_address(self.currency1),
+            int(self.fee),
+            int(self.tick_spacing),
+            Web3.to_checksum_address(self.hooks),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "currency0": self.currency0,
@@ -376,6 +385,9 @@ class UniswapV4Client:
             except Exception as exc:  # pragma: no cover - exercised indirectly in live fallback
                 errors.append(f"{pool_key.to_dict()} -> {exc}")
                 continue
+            if amount_out_units <= 0:
+                errors.append(f"{pool_key.to_dict()} -> quote amount out was 0")
+                continue
 
             self.active_pool_key = pool_key
             min_amount_out_units = self._apply_slippage(amount_out_units, intent.slippage_bps)
@@ -448,17 +460,14 @@ class UniswapV4Client:
         )._encode_transaction_data()
 
     def _encode_swap_data(self, intent: SwapIntent, pool_key: V4PoolKey, zero_for_one: bool) -> str:
-        swap_params = {
-            "zeroForOne": zero_for_one,
-            "amountSpecified": -int(intent.amount_in_units),
-            "sqrtPriceLimitX96": self._sqrt_price_limit(zero_for_one),
-        }
-        settings = {
-            "takeClaims": False,
-            "settleUsingBurn": False,
-        }
+        swap_params = (
+            zero_for_one,
+            -int(intent.amount_in_units),
+            self._sqrt_price_limit(zero_for_one),
+        )
+        settings = (False, False)
         return self.pool_swap_test_contract.functions.swap(
-            pool_key.to_contract_dict(),
+            pool_key.to_contract_tuple(),
             swap_params,
             settings,
             b"",

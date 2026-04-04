@@ -83,7 +83,7 @@ class UniswapV4ClientTests(unittest.TestCase):
         def fake_quote(intent: SwapIntent, pool_key: V4PoolKey) -> tuple[int, int]:
             attempts.append(pool_key)
             if pool_key == client.default_pool_key:
-                raise RuntimeError("no liquidity")
+                return 0, 50_000
             return 123_456, 210_000
 
         client._quote_pool = fake_quote
@@ -97,7 +97,6 @@ class UniswapV4ClientTests(unittest.TestCase):
 
     def test_swap_builds_pool_swap_test_tx_request(self) -> None:
         client = self.make_client()
-        client._encode_swap_data = lambda *_args: "0xswap"
         pool_key = V4PoolKey(
             currency0=client.native_token_address,
             currency1=client.usdc_token_address,
@@ -120,7 +119,7 @@ class UniswapV4ClientTests(unittest.TestCase):
         )
         self.assertEqual(swap.tx_request.to, client.pool_swap_test_address)
         self.assertEqual(swap.tx_request.value, 10**15)
-        self.assertEqual(swap.tx_request.data, "0xswap")
+        self.assertTrue(swap.tx_request.data.startswith("0x"))
         self.assertTrue(swap.raw_response["zeroForOne"])
 
 

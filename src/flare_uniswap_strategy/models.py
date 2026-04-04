@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -22,7 +23,9 @@ def _serialize_value(value: Any) -> Any:
         return value.to_dict()
     if isinstance(value, list):
         return [_serialize_value(item) for item in value]
-    if isinstance(value, dict):
+    if isinstance(value, tuple):
+        return [_serialize_value(item) for item in value]
+    if isinstance(value, Mapping):
         return {key: _serialize_value(item) for key, item in value.items()}
     return value
 
